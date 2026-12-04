@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#F7F7F3</color>
+    <color name="kube_canvas">#F9F9F6</color>
+    <color name="kube_ink">#0C0D10</color>
+    <color name="kube_crimson">#F22638</color>
+</resources>

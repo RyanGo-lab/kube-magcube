@@ -1,0 +1,36 @@
+# Android / Gradle
+.gradle/
+.idea/
+.kotlin/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.iml
+*.hprof
+local.properties
+
+# Build outputs
+*.apk
+*.aab
+
+# Signing keys & secrets
+*.jks
+*.keystore
+keystore.properties
+*.p12
+.env
+
+# ML training data & copyrighted assets
+# Only the on-device runtime model app/src/main/assets/cube_detector.tflite is shipped.
+kube_ml/
+*.pt
+*.onnx
+test_video.mp4
+
+# Temporary & system files
+.DS_Store
+Thumbs.db
+*.log
+*.tmp

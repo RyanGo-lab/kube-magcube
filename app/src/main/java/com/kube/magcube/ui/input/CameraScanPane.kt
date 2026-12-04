@@ -1,0 +1,1190 @@
+package com.kube.magcube.ui.input
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.hardware.camera2.CaptureRequest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.kube.magcube.camera.CellKey
+import com.kube.magcube.camera.CellPixelSampler
+import com.kube.magcube.camera.CellSampleResult
+import com.kube.magcube.camera.ColorScience
+import com.kube.magcube.camera.CubeDetectionLockStateMachine
+import com.kube.magcube.camera.CubeDetector
+import com.kube.magcube.camera.DetectionLockState
+import com.kube.magcube.camera.FlipTransitionPlan
+import com.kube.magcube.camera.LabColor
+import com.kube.magcube.camera.LabColorResolver
+import com.kube.magcube.camera.NormRect
+import com.kube.magcube.camera.RollingModeColorFilter
+import com.kube.magcube.camera.ScanRouteGuide
+import com.kube.magcube.camera.ViewToImageMapper
+import com.kube.magcube.core.model.Face
+import com.kube.magcube.core.model.PuzzleId
+import com.kube.magcube.core.model.StickerColor
+import com.kube.magcube.render.FinishMode
+import com.kube.magcube.ui.components.KiriChamferKey
+import com.kube.magcube.ui.theme.KiriColors
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+private val IdleCyanColor = Color(0xFF00D4FF)
+private val LockedOrangeColor = Color(0xFFFF7A00)
+
+/**
+ * Round 2 定稿相机扫色工作台：
+ * - 「顶部 U 起步 → 腰带绕圈 F→R→B→L → 底面 D」全 90° 顺手闭环 + 中心颜色重复防呆拦截
+ * - CameraX 强制主动压曝 -1.2 EV + 动态防 R 通道爆表保护（下限 -2.0 EV）+ clipToBounds/clipToOutline 绝不遮挡顶栏
+ * - 纯净取景窗（无闪光灯按钮、无 9 个调试小白圈、无顶部调试读数）
+ * - 直板竖屏：上 50% 相机 / 下 50% 3D 魔方；折叠屏展开态：左 50% 3D 魔方 / 右 50% 相机取景窗
+ * - 3D 翻面动画时长与全局「新手模式 / 镜头速度」100% 同步
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+@Composable
+fun CameraScanPane(
+    draft: InputDraftState,
+    colorConfig: ColorPaletteConfig,
+    finishMode: FinishMode,
+    cameraRotateDurationMs: Float,
+    isWideLayout: Boolean,
+    sessionResetNonce: Int,
+    onUndoLastFace: () -> Unit,
+    onFaceConfirmed: (Face, List<CellSampleResult?>, Map<Int, StickerColor>) -> Unit,
+    onSwitchToManual: () -> Unit,
+    onOpenColorConfig: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var hasPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasPermission = granted
+    }
+
+    LaunchedEffect(Unit) {
+        if (!hasPermission) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    if (!hasPermission) {
+        CameraPermissionGate(
+            onRequest = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+            onSwitchManual = onSwitchToManual,
+            modifier = modifier
+        )
+        return
+    }
+
+    val puzzleId = draft.puzzleId
+    val activeFace = draft.activeScanFace
+    val (stdRows, stdCols) = puzzleId.faceDims(activeFace)
+    val (camRows, camCols) = ScanRouteGuide.cameraFaceDims(puzzleId, activeFace)
+
+    var cameraRef by remember { mutableStateOf<Camera?>(null) }
+    var previewSize by remember { mutableStateOf(IntSize(720, 720)) }
+
+    // 曝光控制状态（-1.2 EV 起步，动态防爆光下限 -2.0 EV，稳定后锁定不拉风箱）
+    val currentEvIndexRef = remember { AtomicInteger(0) }
+    val minEvIndexRef = remember { AtomicInteger(0) }
+    val lastEvAdjustMsRef = remember { AtomicLong(0L) }
+    val cleanEvFramesRef = remember { AtomicInteger(0) }
+    val evStabilizedRef = remember { AtomicBoolean(false) }
+
+    fun applyInitialNegativeExposure(cam: Camera?) {
+        val c = cam ?: return
+        try {
+            val exp = c.cameraInfo.exposureState
+            if (!exp.isExposureCompensationSupported) return
+            val step = exp.exposureCompensationStep.toFloat()
+            if (step <= 1e-4f) return
+            val range = exp.exposureCompensationRange
+            val target = (-1.2f / step).roundToInt().coerceIn(range.lower, range.upper)
+            val floor = (-2.0f / step).roundToInt().coerceIn(range.lower, range.upper)
+            c.cameraControl.setExposureCompensationIndex(target)
+            currentEvIndexRef.set(target)
+            minEvIndexRef.set(floor)
+            lastEvAdjustMsRef.set(System.currentTimeMillis())
+            cleanEvFramesRef.set(0)
+            evStabilizedRef.set(false)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun restoreDefaultExposure(cam: Camera?) {
+        val c = cam ?: return
+        try {
+            val exp = c.cameraInfo.exposureState
+            if (exp.isExposureCompensationSupported) {
+                val range = exp.exposureCompensationRange
+                c.cameraControl.setExposureCompensationIndex(0.coerceIn(range.lower, range.upper))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    var lockState by remember { mutableStateOf(DetectionLockState.SEARCHING) }
+    var smoothedViewBox by remember { mutableStateOf<NormRect?>(null) }
+    var liveSmoothedColors by remember { mutableStateOf<List<StickerColor?>?>(null) }
+    var hasOverexposed by remember { mutableStateOf(false) }
+    var duplicateCenterFace by remember { mutableStateOf<Face?>(null) }
+    var detectorError by remember { mutableStateOf<String?>(null) }
+
+    var editingCellIdx by remember(activeFace, puzzleId, sessionResetNonce) { mutableStateOf<Int?>(null) }
+    val faceManualOverrides = remember(activeFace, puzzleId, sessionResetNonce) {
+        mutableStateMapOf<Int, StickerColor>()
+    }
+
+    var focusNonce by remember { mutableIntStateOf(0) }
+    var lastFlipTransition by remember(puzzleId, sessionResetNonce) { mutableStateOf<FlipTransitionPlan?>(null) }
+    var flipTransitionNonce by remember(puzzleId, sessionResetNonce) { mutableIntStateOf(0) }
+
+    val stateMachine = remember {
+        CubeDetectionLockStateMachine(
+            enterConfThreshold = 0.50f,
+            exitConfThreshold = 0.25f,
+            requiredConsecutiveHits = 3,
+            exitHoldMs = 650L,
+            emaAlpha = 0.35f
+        )
+    }
+    val modeFilter = remember { RollingModeColorFilter(windowSize = 4) }
+    val latestStdSamplesRef = remember { AtomicReference<List<CellSampleResult?>>(emptyList()) }
+    val lastAnalyzeMs = remember { AtomicLong(0L) }
+    val pausedFlag = remember { AtomicBoolean(false) }
+    val stateLockObj = remember { Any() }
+
+    val detectorRef = remember { AtomicReference<CubeDetector?>(null) }
+    val analysisExecutor = remember {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "KubeTfliteAnalyzer").apply { isDaemon = true }
+        }
+    }
+
+    DisposableEffect(context) {
+        try {
+            detectorRef.set(CubeDetector(context))
+            detectorError = null
+        } catch (t: Throwable) {
+            detectorError = "端侧检测模型加载失败：${t.message ?: "未知错误"}"
+        }
+        onDispose {
+            pausedFlag.set(true)
+            restoreDefaultExposure(cameraRef)
+            analysisExecutor.shutdownNow()
+            detectorRef.getAndSet(null)?.close()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    pausedFlag.set(true)
+                    synchronized(stateLockObj) {
+                        stateMachine.resetToSearching()
+                        modeFilter.reset()
+                    }
+                    lockState = DetectionLockState.SEARCHING
+                    smoothedViewBox = null
+                    liveSmoothedColors = null
+                    duplicateCenterFace = null
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    pausedFlag.set(false)
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(obs)
+        }
+    }
+
+    LaunchedEffect(sessionResetNonce) {
+        synchronized(stateLockObj) {
+            stateMachine.resetToSearching(System.currentTimeMillis(), cooldownMs = 220L)
+            modeFilter.reset()
+        }
+        latestStdSamplesRef.set(emptyList())
+        lockState = DetectionLockState.SEARCHING
+        smoothedViewBox = null
+        liveSmoothedColors = null
+        hasOverexposed = false
+        duplicateCenterFace = null
+        editingCellIdx = null
+        lastFlipTransition = null
+        flipTransitionNonce = 0
+        focusNonce++
+        applyInitialNegativeExposure(cameraRef)
+    }
+
+    val liveLearnedPalette = remember(puzzleId, colorConfig.calibratedLabs, draft.scannedFaces, draft.rawSamples, draft.faces) {
+        val base = if (colorConfig.isCameraCalibrated) {
+            colorConfig.calibratedLabs
+        } else {
+            ColorScience.stickerlessReferenceLabPalette()
+        }
+        LabColorResolver.buildLivePaletteFromLockedCenters(
+            puzzleId = puzzleId,
+            basePalette = base,
+            scannedFaces = draft.scannedFaces,
+            rawSamples = draft.rawSamples,
+            faces = draft.faces
+        )
+    }
+
+    val latestPuzzleId by rememberUpdatedState(puzzleId)
+    val latestActiveFace by rememberUpdatedState(activeFace)
+    val latestLivePalette by rememberUpdatedState(liveLearnedPalette)
+    val latestDraft by rememberUpdatedState(draft)
+    val latestPreviewSize by rememberUpdatedState(previewSize)
+    val latestCameraRef by rememberUpdatedState(cameraRef)
+    val latestManualCenterOverride by rememberUpdatedState(faceManualOverrides[4])
+
+    LaunchedEffect(draft.wbLocked, cameraRef) {
+        val cam = cameraRef ?: return@LaunchedEffect
+        try {
+            val c2 = Camera2CameraControl.from(cam.cameraControl)
+            val opts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, draft.wbLocked)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, draft.wbLocked)
+                .build()
+            c2.setCaptureRequestOptions(opts)
+        } catch (_: Throwable) {
+        }
+    }
+
+    val mergedLiveColors: List<StickerColor?>? = remember(lockState, liveSmoothedColors, faceManualOverrides.toMap(), stdRows, stdCols) {
+        if (lockState != DetectionLockState.LOCKED) {
+            null
+        } else {
+            val base = liveSmoothedColors ?: List(stdRows * stdCols) { null }
+            List(stdRows * stdCols) { idx ->
+                faceManualOverrides[idx] ?: base.getOrNull(idx)
+            }
+        }
+    }
+
+    val isLocked = lockState == DetectionLockState.LOCKED
+    val effectiveDuplicateCenter = remember(isLocked, duplicateCenterFace, latestManualCenterOverride, draft.scannedFaces, draft.faces) {
+        if (!isLocked) {
+            null
+        } else if (latestManualCenterOverride != null) {
+            draft.scannedFaces.firstOrNull { f ->
+                f != activeFace && draft.faces[f]?.getOrNull(4) == latestManualCenterOverride
+            }
+        } else {
+            duplicateCenterFace
+        }
+    }
+    val canContinue = isLocked && effectiveDuplicateCenter == null
+
+    val onConfirmContinue = {
+        val snap = latestStdSamplesRef.get()
+        if (canContinue && snap.size == stdRows * stdCols && snap.any { it != null }) {
+            val overridesCopy = faceManualOverrides.toMap()
+            val nextScanned = draft.scannedFaces + activeFace
+            val nextFace = ScanRouteGuide.nextUnscannedFace(nextScanned, activeFace)
+
+            // 翻面动画时长与全局速度配置同步（例如新手低速 1400ms、中速 1050ms、高速 750ms）
+            val flipDurMs = cameraRotateDurationMs.coerceAtLeast(650f)
+            val plan = if (nextFace != null && nextFace != activeFace) {
+                ScanRouteGuide.buildFlipTransition(activeFace, nextFace, moveDurationMs = flipDurMs)
+            } else {
+                null
+            }
+            val cooldown = (flipDurMs + 180f).toLong()
+
+            synchronized(stateLockObj) {
+                stateMachine.resetToSearching(System.currentTimeMillis(), cooldownMs = cooldown)
+                modeFilter.reset()
+            }
+            lockState = DetectionLockState.SEARCHING
+            smoothedViewBox = null
+            liveSmoothedColors = null
+            duplicateCenterFace = null
+            editingCellIdx = null
+            faceManualOverrides.clear()
+
+            if (plan != null) {
+                lastFlipTransition = plan
+                flipTransitionNonce++
+            }
+            onFaceConfirmed(activeFace, snap, overridesCopy)
+        }
+    }
+
+    // 1. 纯净相机取景窗（强制 clipToBounds 杜绝遮挡顶部亮白栏；已彻底移除闪光灯与 9 个调试小白圈）
+    val cameraPane: @Composable (Modifier) -> Unit = { mod ->
+        Box(
+            modifier = mod
+                .clipToBounds()
+                .background(Color(0xFF0E1014))
+                .onSizeChanged { previewSize = it }
+        ) {
+            CameraXCompatPreview(
+                lifecycleOwner = lifecycleOwner,
+                executor = analysisExecutor,
+                sessionKey = sessionResetNonce,
+                onCameraBound = { cam ->
+                    cameraRef = cam
+                    applyInitialNegativeExposure(cam)
+                },
+                onAnalyzeFrame = { imageProxy ->
+                    val now = System.currentTimeMillis()
+                    if (pausedFlag.get() || now - lastAnalyzeMs.get() < 45L) {
+                        imageProxy.close()
+                        return@CameraXCompatPreview
+                    }
+                    lastAnalyzeMs.set(now)
+
+                    try {
+                        val vw = latestPreviewSize.width.toFloat()
+                        val vh = latestPreviewSize.height.toFloat()
+                        if (vw < 32f || vh < 32f) return@CameraXCompatPreview
+
+                        val detEngine = detectorRef.get() ?: return@CameraXCompatPreview
+                        val plane = imageProxy.planes[0]
+                        val (spec, rawDet) = detEngine.detectFromRgbaBuffer(
+                            rgbaBuffer = plane.buffer,
+                            imageWidth = imageProxy.width,
+                            imageHeight = imageProxy.height,
+                            rowStride = plane.rowStride,
+                            pixelStride = plane.pixelStride,
+                            rotationDegrees = imageProxy.imageInfo.rotationDegrees
+                        )
+
+                        val viewBox = rawDet?.let { spec.uprightPxRectToView(it.uprightBox, vw, vh) }
+                        val pid = latestPuzzleId
+                        val face = latestActiveFace
+                        val livePal = latestLivePalette
+                        val draftNow = latestDraft
+                        val (sRows, sCols) = pid.faceDims(face)
+
+                        val snap: com.kube.magcube.camera.DetectionLockSnapshot
+                        var filteredColors: List<StickerColor?>? = null
+                        var overExp = false
+                        var dupFace: Face? = null
+
+                        synchronized(stateLockObj) {
+                            snap = stateMachine.update(rawDet, viewBox, now)
+                            val upBox = snap.smoothedUprightBox
+                            if (snap.state == DetectionLockState.LOCKED && upBox != null) {
+                                val bases = ViewToImageMapper.buildCellBasesFromUprightBox(
+                                    puzzleId = pid,
+                                    face = face,
+                                    uprightBox = upBox,
+                                    spec = spec,
+                                    insetFraction = 0.12f
+                                )
+                                val stdSamples = MutableList<CellSampleResult?>(sRows * sCols) { null }
+                                var anyBlownHighlight = false
+                                var anyRedClipped = false
+
+                                for (b in bases) {
+                                    if (b == null) continue
+                                    val res = CellPixelSampler.sampleFromRgbaBuffer(
+                                        buffer = plane.buffer,
+                                        width = imageProxy.width,
+                                        height = imageProxy.height,
+                                        rowStride = plane.rowStride,
+                                        pixelStride = plane.pixelStride,
+                                        cx = b.cx,
+                                        cy = b.cy,
+                                        ux = b.ux,
+                                        uy = b.uy,
+                                        vx = b.vx,
+                                        vy = b.vy,
+                                        excludeCenterLogo = b.excludeCenterLogo
+                                    )
+                                    if (res.isOverexposed) overExp = true
+                                    if (res.overexposedRatio > 0.35f) anyBlownHighlight = true
+                                    if (res.redClippedRatio > 0.40f) anyRedClipped = true
+                                    val dstIdx = b.row * sCols + b.col
+                                    if (dstIdx in stdSamples.indices) {
+                                        stdSamples[dstIdx] = res
+                                    }
+                                }
+
+                                val camNow = latestCameraRef
+                                if (camNow != null && !evStabilizedRef.get() && !draftNow.wbLocked) {
+                                    if (anyBlownHighlight || anyRedClipped) {
+                                        cleanEvFramesRef.set(0)
+                                        val curIdx = currentEvIndexRef.get()
+                                        val floorIdx = minEvIndexRef.get()
+                                        if (curIdx > floorIdx && now - lastEvAdjustMsRef.get() >= 550L) {
+                                            val nextIdx = (curIdx - 1).coerceAtLeast(floorIdx)
+                                            try {
+                                                camNow.cameraControl.setExposureCompensationIndex(nextIdx)
+                                                currentEvIndexRef.set(nextIdx)
+                                                lastEvAdjustMsRef.set(now)
+                                            } catch (_: Throwable) {
+                                            }
+                                        }
+                                    } else {
+                                        if (cleanEvFramesRef.incrementAndGet() >= 6) {
+                                            evStabilizedRef.set(true)
+                                        }
+                                    }
+                                }
+
+                                val allLabsForWb = ArrayList<LabColor>(64)
+                                for (f in draftNow.scannedFaces) {
+                                    draftNow.rawSamples[f]?.forEach { s -> if (s != null) allLabsForWb.add(s.lab) }
+                                }
+                                stdSamples.forEach { s -> if (s != null) allLabsForWb.add(s.lab) }
+                                val (wbA, wbB) = ColorScience.estimateWhitePointShift(allLabsForWb)
+
+                                val rawClassified = LabColorResolver.classifyFaceWithLiveCenter(
+                                    puzzleId = pid,
+                                    face = face,
+                                    standardOrderedSamples = stdSamples,
+                                    baseLivePalette = livePal,
+                                    wbShiftA = wbA,
+                                    wbShiftB = wbB
+                                )
+                                val smoothedCols = modeFilter.pushFrame(rawClassified)
+                                filteredColors = smoothedCols
+                                latestStdSamplesRef.set(stdSamples)
+
+                                val centerSample = stdSamples.getOrNull(4)
+                                val centerColor = smoothedCols.getOrNull(4)
+                                dupFace = LabColorResolver.findDuplicateScannedCenter(
+                                    puzzleId = pid,
+                                    activeFace = face,
+                                    currentCenterLab = centerSample?.lab,
+                                    currentCenterColor = centerColor,
+                                    scannedFaces = draftNow.scannedFaces,
+                                    rawSamples = draftNow.rawSamples,
+                                    faces = draftNow.faces,
+                                    deltaEThreshold = 14.0
+                                )
+                            } else {
+                                modeFilter.reset()
+                                latestStdSamplesRef.set(emptyList())
+                            }
+                        }
+
+                        ContextCompat.getMainExecutor(context).execute {
+                            lockState = snap.state
+                            smoothedViewBox = snap.smoothedViewBox
+                            liveSmoothedColors = filteredColors
+                            hasOverexposed = overExp
+                            duplicateCenterFace = dupFace
+                        }
+                    } finally {
+                        imageProxy.close()
+                    }
+                },
+                modifier = Modifier.fillMaxSize().clipToBounds()
+            )
+
+            // 纯净细线网格取景框（已彻底移除 9 个调试小白圈，Void 中心格保持挖空）
+            PureViewfinderOverlay(
+                puzzleId = puzzleId,
+                camRows = camRows,
+                camCols = camCols,
+                isLocked = isLocked,
+                isDuplicateCenter = effectiveDuplicateCenter != null,
+                lockedViewBox = smoothedViewBox,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // 左上极简胶囊：进度 + 小撤销
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .background(KiriColors.Ink.copy(alpha = 0.80f))
+                        .border(
+                            1.4.dp,
+                            when {
+                                effectiveDuplicateCenter != null -> KiriColors.Crimson
+                                isLocked -> LockedOrangeColor
+                                else -> IdleCyanColor
+                            }
+                        )
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "${draft.scannedFaces.size}/6 · ${ScanRouteGuide.shortFaceTag(activeFace)}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Black,
+                        color = KiriColors.White
+                    )
+                }
+
+                if (draft.undoStack.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .background(KiriColors.Ink.copy(alpha = 0.74f))
+                            .border(1.dp, Color.White.copy(alpha = 0.55f))
+                            .clickable(role = Role.Button) {
+                                lastFlipTransition = null
+                                onUndoLastFace()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "撤销",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KiriColors.White
+                        )
+                    }
+                }
+            }
+
+            // 右上极简工具：仅保留「6面校准」（已彻底移除闪光灯）
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .height(32.dp)
+                    .background(KiriColors.Ink.copy(alpha = 0.78f))
+                    .border(
+                        1.2.dp,
+                        if (colorConfig.isCameraCalibrated) Color(0xFF53F27C) else Color.White.copy(alpha = 0.65f)
+                    )
+                    .clickable(role = Role.Button, onClick = onOpenColorConfig)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (colorConfig.isCameraCalibrated) "已校准" else "6面校准",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Black,
+                    color = KiriColors.White
+                )
+            }
+
+            // 取景区下方状态提示
+            val hintText = when {
+                detectorError != null -> detectorError!!
+                effectiveDuplicateCenter != null -> "该中心面已扫过，请按箭头翻到未扫面"
+                hasOverexposed && isLocked -> "局部反光略强，红橙微偏无需死磕，扫完 6 面自动纠偏"
+                isLocked -> "已锁定魔方 · 红橙微偏无需死磕，扫完 6 面自动纠偏"
+                else -> ScanRouteGuide.stepPrompt(activeFace, draft.scannedFaces.size)
+            }
+            val bannerBg = when {
+                effectiveDuplicateCenter != null -> KiriColors.Crimson.copy(alpha = 0.94f)
+                else -> KiriColors.Ink.copy(alpha = 0.72f)
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(bannerBg)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = hintText,
+                    fontSize = if (effectiveDuplicateCenter != null) 12.sp else 11.sp,
+                    fontWeight = FontWeight.Black,
+                    color = KiriColors.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+
+    // 2. 超大饱满同源 OpenGL ES 3.0 Florian Cut 高定 3D 魔方区（严格 50% 区域）
+    val cubeStagePane: @Composable (Modifier) -> Unit = { mod ->
+        val showFlipGuideBanner = !isLocked && draft.scannedFaces.isNotEmpty()
+        val guideDir = lastFlipTransition?.direction ?: ScanRouteGuide.flipDirectionForTargetFace(activeFace)
+        val guideHeadline = lastFlipTransition?.headline ?: ScanRouteGuide.directionHeadlineForTargetFace(activeFace)
+
+        Box(
+            modifier = mod
+                .clipToBounds()
+                .background(KiriColors.Canvas)
+        ) {
+            InputCube3DCanvas(
+                puzzleId = puzzleId,
+                faces = draft.faces,
+                customHexColors = colorConfig.customHexColors,
+                selectedCell = editingCellIdx?.let { idx -> CellKey(activeFace, idx / stdCols, idx % stdCols) },
+                highlightCells = emptyList(),
+                focusFace = activeFace,
+                focusNonce = focusNonce,
+                finishMode = finishMode,
+                activeScanFace = activeFace,
+                liveFaceColors = mergedLiveColors,
+                faceOutlineColor = when {
+                    effectiveDuplicateCenter != null -> KiriColors.Crimson
+                    isLocked -> LockedOrangeColor
+                    else -> IdleCyanColor
+                },
+                flipTransition = lastFlipTransition,
+                flipTransitionNonce = flipTransitionNonce,
+                cameraRotateDurationMs = cameraRotateDurationMs,
+                directionBannerDirection = guideDir,
+                directionBannerText = guideHeadline,
+                showDirectionBanner = showFlipGuideBanner,
+                interactive = true,
+                allowCellClick = isLocked,
+                onlyClickFace = activeFace,
+                onCellClick = { cell ->
+                    if (isLocked && cell.face == activeFace) {
+                        val idx = cell.row * stdCols + cell.col
+                        editingCellIdx = if (editingCellIdx == idx) null else idx
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // 左上轻角标：状态 + 回正 + 「重播翻面」
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .background(KiriColors.White)
+                        .border(
+                            1.5.dp,
+                            when {
+                                effectiveDuplicateCenter != null -> KiriColors.Crimson
+                                isLocked -> LockedOrangeColor
+                                else -> IdleCyanColor
+                            }
+                        )
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = when {
+                            effectiveDuplicateCenter != null -> "重复面拦截"
+                            isLocked -> "实时锁定 · ${ScanRouteGuide.shortFaceTag(activeFace)}"
+                            else -> "待机搜寻 · ${ScanRouteGuide.shortFaceTag(activeFace)}"
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black,
+                        color = if (effectiveDuplicateCenter != null) KiriColors.Crimson else KiriColors.Ink
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .background(KiriColors.White)
+                        .border(1.5.dp, KiriColors.Ink)
+                        .clickable(role = Role.Button) { focusNonce = maxOf(focusNonce, flipTransitionNonce) + 1 }
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = "回正",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black,
+                        color = KiriColors.Ink
+                    )
+                }
+
+                if (lastFlipTransition != null) {
+                    Box(
+                        modifier = Modifier
+                            .background(KiriColors.Ink)
+                            .border(1.5.dp, LockedOrangeColor)
+                            .clickable(role = Role.Button) {
+                                // 重播时同样按当前全局最新速度同步慢放
+                                val cur = lastFlipTransition
+                                if (cur != null) {
+                                    lastFlipTransition = cur.copy(totalMoveMs = cameraRotateDurationMs.coerceAtLeast(650f))
+                                }
+                                flipTransitionNonce++
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "重播翻面",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Black,
+                            color = KiriColors.White
+                        )
+                    }
+                }
+            }
+
+            // 锁定态点击 3D 魔方当前面任意单格弹出紧凑 6 色微调条
+            val activeEditIdx = editingCellIdx
+            if (isLocked && activeEditIdx != null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .background(KiriColors.White)
+                        .border(1.8.dp, KiriColors.Ink)
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StickerColor.entries.forEach { sc ->
+                        val hex = colorConfig.customHexColors[sc] ?: sc.defaultHex
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .background(Color(ColorScience.hexToRgbInt(hex)))
+                                .border(1.5.dp, KiriColors.Ink)
+                                .clickable(role = Role.Button) {
+                                    faceManualOverrides[activeEditIdx] = sc
+                                    editingCellIdx = null
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = sc.zhName,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                color = if (sc.darkText) KiriColors.Ink else KiriColors.White
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 直板机保留原有左/下半区底部悬浮切角实体键「继续 ↻」；折叠屏展开态彻底移除左半区占位，使 3D 预览垂直居中更饱满
+            if (!isWideLayout) {
+                AnimatedVisibility(
+                    visible = isLocked,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 20.dp, vertical = 14.dp)
+                ) {
+                    val isLastFace = draft.scannedFaces.size >= 5 && activeFace !in draft.scannedFaces
+                    KiriChamferKey(
+                        modifier = Modifier.width(196.dp),
+                        dark = true,
+                        showCrimsonTriangle = canContinue,
+                        enabled = canContinue,
+                        height = 50.dp,
+                        contentDesc = if (isLastFace) "确认最后一面并自动纠偏求解" else "锁定当前面并继续翻面",
+                        onClick = onConfirmContinue
+                    ) {
+                        Text(
+                            text = when {
+                                !canContinue -> "已扫过 · 请翻面"
+                                isLastFace -> "完成求解 ↻"
+                                else -> "继续 ↻"
+                            },
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 1.2.sp,
+                            color = KiriColors.White
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 双形态严格 50:50 布局：
+    // - 折叠屏展开态（Galaxy Z Fold5 横向大屏）：左半 50% 饱满居中 3D 魔方 + 右半 50% 上方相机取景窗 / 下方居中「继续 ↻」按钮
+    // - 直板机（竖屏）：上半 50% 相机取景窗 + 下半 50% 3D 魔方（零改动）
+    if (isWideLayout) {
+        val isLastFace = draft.scannedFaces.size >= 5 && activeFace !in draft.scannedFaces
+        Row(modifier = modifier.fillMaxSize()) {
+            cubeStagePane(Modifier.weight(1f).fillMaxHeight())
+            Box(modifier = Modifier.width(2.dp).fillMaxHeight().background(KiriColors.Ink))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(KiriColors.Canvas)
+            ) {
+                cameraPane(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.5.dp)
+                        .background(KiriColors.Ink)
+                )
+                // 右半区取景窗正下方固定高度操作槽（防取景窗尺寸跳变），水平居中放置 -6° 切角「继续 ↻」键，留足左侧铰链安全边距与底部间距
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(80.dp)
+                        .background(KiriColors.Canvas)
+                        .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isLocked) {
+                        KiriChamferKey(
+                            modifier = Modifier.width(196.dp),
+                            dark = true,
+                            showCrimsonTriangle = canContinue,
+                            enabled = canContinue,
+                            height = 50.dp,
+                            contentDesc = if (isLastFace) "确认最后一面并自动纠偏求解" else "锁定当前面并继续翻面",
+                            onClick = onConfirmContinue
+                        ) {
+                            Text(
+                                text = when {
+                                    !canContinue -> "已扫过 · 请翻面"
+                                    isLastFace -> "完成求解 ↻"
+                                    else -> "继续 ↻"
+                                },
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 1.2.sp,
+                                color = KiriColors.White
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "对准取景框 · 锁定后点击此处继续",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KiriColors.InkSub,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        Column(modifier = modifier.fillMaxSize()) {
+            cameraPane(Modifier.weight(1f).fillMaxWidth())
+            Box(modifier = Modifier.fillMaxWidth().height(2.dp).background(KiriColors.Ink))
+            cubeStagePane(Modifier.weight(1f).fillMaxWidth())
+        }
+    }
+}
+
+/**
+ * 纯净细线网格取景框（零 9 个调试小白圈，Void 中心格保持挖空）。
+ */
+@Composable
+private fun PureViewfinderOverlay(
+    puzzleId: PuzzleId,
+    camRows: Int,
+    camCols: Int,
+    isLocked: Boolean,
+    isDuplicateCenter: Boolean,
+    lockedViewBox: NormRect?,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w < 32f || h < 32f) return@Canvas
+
+        val guideRect = computeViewfinderRect(w, h, camRows, camCols)
+
+        val activeRect = if (isLocked && lockedViewBox != null && lockedViewBox.width > 24f && lockedViewBox.height > 24f) {
+            val cropped = lockedViewBox.cropToAspect(camCols.toFloat() / camRows.toFloat())
+            val inset = cropped.insetByFraction(0.12f)
+            Rect(
+                left = inset.left.coerceIn(4f, w - 24f),
+                top = inset.top.coerceIn(4f, h - 24f),
+                right = inset.right.coerceIn(28f, w - 4f),
+                bottom = inset.bottom.coerceIn(28f, h - 4f)
+            )
+        } else {
+            guideRect
+        }
+
+        val maskCol = Color(0x520C0D10)
+        drawRect(maskCol, Offset.Zero, Size(w, activeRect.top))
+        drawRect(maskCol, Offset(0f, activeRect.bottom), Size(w, (h - activeRect.bottom).coerceAtLeast(0f)))
+        drawRect(maskCol, Offset(0f, activeRect.top), Size(activeRect.left, activeRect.height))
+        drawRect(maskCol, Offset(activeRect.right, activeRect.top), Size((w - activeRect.right).coerceAtLeast(0f), activeRect.height))
+
+        val lineColor = when {
+            isDuplicateCenter -> KiriColors.Crimson
+            isLocked -> LockedOrangeColor
+            else -> IdleCyanColor
+        }
+        val cellW = activeRect.width / camCols.toFloat()
+        val cellH = activeRect.height / camRows.toFloat()
+
+        for (c in 1 until camCols) {
+            val x = activeRect.left + c * cellW
+            drawLine(
+                color = lineColor.copy(alpha = if (isLocked) 0.78f else 0.48f),
+                start = Offset(x, activeRect.top),
+                end = Offset(x, activeRect.bottom),
+                strokeWidth = 1.25f * density
+            )
+        }
+        for (r in 1 until camRows) {
+            val y = activeRect.top + r * cellH
+            drawLine(
+                color = lineColor.copy(alpha = if (isLocked) 0.78f else 0.48f),
+                start = Offset(activeRect.left, y),
+                end = Offset(activeRect.right, y),
+                strokeWidth = 1.25f * density
+            )
+        }
+
+        if (puzzleId.isVoid && camRows == 3 && camCols == 3) {
+            val vx0 = activeRect.left + cellW
+            val vy0 = activeRect.top + cellH
+            drawLine(lineColor.copy(alpha = 0.65f), Offset(vx0 + 5f * density, vy0 + 5f * density), Offset(vx0 + cellW - 5f * density, vy0 + cellH - 5f * density), 1.4f * density)
+            drawLine(lineColor.copy(alpha = 0.65f), Offset(vx0 + cellW - 5f * density, vy0 + 5f * density), Offset(vx0 + 5f * density, vy0 + cellH - 5f * density), 1.4f * density)
+        }
+
+        if ((puzzleId == PuzzleId.CUBE_3X3 || puzzleId == PuzzleId.CUBOID_3X3X2) && camRows == 3 && camCols == 3) {
+            val cx = activeRect.left + 1.5f * cellW
+            val cy = activeRect.top + 1.5f * cellH
+            val lw = cellW * 0.45f
+            val lh = cellH * 0.45f
+            drawRect(
+                color = lineColor.copy(alpha = 0.55f),
+                topLeft = Offset(cx - lw * 0.5f, cy - lh * 0.5f),
+                size = Size(lw, lh),
+                style = Stroke(width = 1.0f * density, pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f * density, 4f * density), 0f))
+            )
+        }
+
+        drawRect(
+            color = lineColor,
+            topLeft = activeRect.topLeft,
+            size = activeRect.size,
+            style = Stroke(width = (if (isLocked) 2.4f else 1.8f) * density)
+        )
+
+        val cornerLen = min(activeRect.width, activeRect.height) * 0.14f
+        val cornerW = 3.4f * density
+        drawLine(lineColor, Offset(activeRect.left, activeRect.top), Offset(activeRect.left + cornerLen, activeRect.top), cornerW, StrokeCap.Square)
+        drawLine(lineColor, Offset(activeRect.left, activeRect.top), Offset(activeRect.left, activeRect.top + cornerLen), cornerW, StrokeCap.Square)
+        drawLine(lineColor, Offset(activeRect.right, activeRect.top), Offset(activeRect.right - cornerLen, activeRect.top), cornerW, StrokeCap.Square)
+        drawLine(lineColor, Offset(activeRect.right, activeRect.top), Offset(activeRect.right, activeRect.top + cornerLen), cornerW, StrokeCap.Square)
+        drawLine(lineColor, Offset(activeRect.left, activeRect.bottom), Offset(activeRect.left + cornerLen, activeRect.bottom), cornerW, StrokeCap.Square)
+        drawLine(lineColor, Offset(activeRect.left, activeRect.bottom), Offset(activeRect.left, activeRect.bottom - cornerLen), cornerW, StrokeCap.Square)
+        drawLine(lineColor, Offset(activeRect.right, activeRect.bottom), Offset(activeRect.right - cornerLen, activeRect.bottom), cornerW, StrokeCap.Square)
+        drawLine(lineColor, Offset(activeRect.right, activeRect.bottom), Offset(activeRect.right, activeRect.bottom - cornerLen), cornerW, StrokeCap.Square)
+    }
+}
+
+internal fun computeViewfinderRect(
+    viewW: Float,
+    viewH: Float,
+    rows: Int,
+    cols: Int
+): Rect {
+    val maxBoxW = viewW * 0.64f
+    val maxBoxH = viewH * 0.64f
+    val cellSize = min(maxBoxW / cols.toFloat(), maxBoxH / rows.toFloat()).coerceAtLeast(16f)
+    val fw = cellSize * cols
+    val fh = cellSize * rows
+    val left = (viewW - fw) * 0.5f
+    val top = (viewH - fh) * 0.5f
+    return Rect(left, top, left + fw, top + fh)
+}
+
+/**
+ * CameraX PreviewView（强制 COMPATIBLE + clipToOutline=true + FILL_CENTER），彻底杜绝视频流溢出遮挡顶部亮白栏。
+ */
+@Composable
+fun CameraXCompatPreview(
+    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    executor: java.util.concurrent.Executor,
+    sessionKey: Int = 0,
+    onCameraBound: (Camera) -> Unit,
+    onAnalyzeFrame: (androidx.camera.core.ImageProxy) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val latestAnalyze by rememberUpdatedState(onAnalyzeFrame)
+    val latestOnBound by rememberUpdatedState(onCameraBound)
+
+    val previewView = remember {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            clipToOutline = true
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, sessionKey) {
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        var boundProvider: ProcessCameraProvider? = null
+        val listener = Runnable {
+            try {
+                val provider = providerFuture.get()
+                boundProvider = provider
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also { ia ->
+                        ia.setAnalyzer(executor) { proxy ->
+                            latestAnalyze(proxy)
+                        }
+                    }
+
+                provider.unbindAll()
+                val cam = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    analysis
+                )
+                latestOnBound(cam)
+            } catch (_: Throwable) {
+            }
+        }
+        providerFuture.addListener(listener, ContextCompat.getMainExecutor(context))
+
+        onDispose {
+            try {
+                boundProvider?.unbindAll()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    AndroidView(
+        factory = { previewView },
+        modifier = modifier.clipToBounds()
+    )
+}
+
+@Composable
+private fun CameraPermissionGate(
+    onRequest: () -> Unit,
+    onSwitchManual: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(KiriColors.White)
+                .border(2.dp, KiriColors.Ink)
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "需要相机权限以启用端侧实时扫色",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Black,
+                color = KiriColors.Ink
+            )
+            Text(
+                text = "《磁方》100% 离线运行，端侧 TFLite 检测与色度计算仅在本地内存完成，不联网、不保存照片。",
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = KiriColors.InkSub
+            )
+            KiriChamferKey(
+                modifier = Modifier.fillMaxWidth(),
+                dark = true,
+                showCrimsonTriangle = true,
+                height = 46.dp,
+                onClick = onRequest
+            ) {
+                Text("授予相机权限", fontSize = 13.sp, fontWeight = FontWeight.Black, color = KiriColors.White)
+            }
+            KiriChamferKey(
+                modifier = Modifier.fillMaxWidth(),
+                dark = false,
+                height = 44.dp,
+                onClick = onSwitchManual
+            ) {
+                Text("改用 3D 型号 / 折纸手动录入", fontSize = 12.5.sp, fontWeight = FontWeight.Black, color = KiriColors.Ink)
+            }
+        }
+    }
+}
