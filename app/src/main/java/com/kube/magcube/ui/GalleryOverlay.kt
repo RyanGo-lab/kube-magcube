@@ -13,7 +13,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -24,8 +26,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -34,6 +39,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -41,7 +47,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -59,28 +67,33 @@ import com.kube.magcube.ui.components.CloseGlyph
 import com.kube.magcube.ui.components.KiriChamferKey
 import com.kube.magcube.ui.components.KiriIconChamferButton
 import com.kube.magcube.ui.theme.KiriColors
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
- * 同源离屏 FBO 3D 单页一体无框展厅（严格对照 v0.2-round2-locked 视觉基准）：
+ * 同源离屏 FBO 3D 单页一体无框展厅（严格保持视觉基准，增量升级 36 款花式懒加载网格与短/长按双通道）：
  * - 单页滚动一体结构：顶栏「展厅 · PUZZLE GALLERY」+ 右侧切角关闭键
  * - 上半区：6 款魔方同源离屏 3D 无框陈列（顶排 3 列长方体 + 中排非对称 C 位 3×3 / Void / 2×2）
  * - 中间：极细浅灰分隔标尺（左 PATTERNS / 右 当前正方体型号花式图鉴，长方体默认展示 3×3 花式图鉴）
- * - 下半区：全部复用同源 OpenGL ES 3.0 2× SSAA 离屏透明底 Florian Cut 3D 魔方图，3 列对称悬浮排布，仅下方显示绯红编号 + 墨黑名称
- * - 静谧交互：未选中时不显示底部操作栏；点击任意 3D 花式后轻聚焦并平滑浮出居中限宽双动作条（试看效果 / 从当前态直达）；点空白处或返回键收起
+ * - 下半区：LazyVerticalGrid 懒加载渲染永久本地 PNG 缓存（直板 3 列 / 折叠屏展开态 4 列或 6 列），零全局弹簧动画
+ * - 静谧交互：未选中时不显示底部操作栏；点击任意 3D 花式后浮出居中限宽双动作条（试看效果 / 扫描实物直达，长按直达当前态）
  */
 @Composable
 fun GalleryOverlay(
     selectedPuzzle: PuzzleId,
     thumbs: GalleryThumbBundle?,
     @Suppress("UNUSED_PARAMETER") customHexColors: Map<StickerColor, String>,
-    @Suppress("UNUSED_PARAMETER") isFoldExpanded: Boolean,
+    isFoldExpanded: Boolean,
     isSolving: Boolean,
     onSelectPuzzle: (PuzzleId) -> Unit,
     @Suppress("UNUSED_PARAMETER") onSwitchPuzzleKeepGallery: (PuzzleId) -> Unit,
     onPreviewPattern: (PatternEntry) -> Unit,
+    onScanDirectPattern: (PatternEntry) -> Unit,
     onSolveDirectPattern: (PatternEntry) -> Unit,
+    onVisiblePatternsChanged: (List<String>) -> Unit,
     onClose: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
+
     // 当前为长方体时默认展示 3×3 花式图鉴；正方体则对应展示自身型号花式图鉴
     val displayPatternPuzzle = if (selectedPuzzle.isCuboid) PuzzleId.CUBE_3X3 else selectedPuzzle
     val patterns = remember(displayPatternPuzzle) { PatternCatalog.forPuzzle(displayPatternPuzzle) }
@@ -107,6 +120,21 @@ fun GalleryOverlay(
     }
 
     val clearSelectionInteraction = remember { MutableInteractionSource() }
+    val gridState = rememberLazyGridState()
+    val patternIdSet = remember(patterns) { patterns.map { it.id }.toHashSet() }
+
+    // 实时同步当前屏幕可见的花式 ID 给永久缓存渲染队列，确保首次打开可见项最先出图
+    LaunchedEffect(gridState, patternIdSet) {
+        snapshotFlow {
+            gridState.layoutInfo.visibleItemsInfo
+                .mapNotNull { info -> info.key as? String }
+                .filter { it in patternIdSet }
+        }
+            .distinctUntilChanged()
+            .collect { visibleIds ->
+                onVisiblePatternsChanged(visibleIds)
+            }
+    }
 
     Box(
         modifier = Modifier
@@ -139,8 +167,8 @@ fun GalleryOverlay(
             }
             Box(modifier = Modifier.fillMaxWidth().height(2.dp).background(KiriColors.Ink))
 
-            // 单页一体滚动内容区（点击空白处取消当前花式选中并收起底栏）
-            Column(
+            // 单页一体懒加载网格区（直板 3 列 12 整行；折叠屏展开态 4 列 9 整行或 6 列 6 整行）
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -148,138 +176,162 @@ fun GalleryOverlay(
                         interactionSource = clearSelectionInteraction,
                         indication = null,
                         enabled = selectedPattern != null
-                    ) { selectedPatternId = null }
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                    ) { selectedPatternId = null },
+                contentAlignment = Alignment.TopCenter
             ) {
-                Column(
+                val gridCols = when {
+                    maxWidth >= 820.dp -> 6
+                    isFoldExpanded || maxWidth >= 580.dp -> 4
+                    else -> 3
+                }
+                val contentMaxWidth = when (gridCols) {
+                    6 -> 980.dp
+                    4 -> 760.dp
+                    else -> 560.dp
+                }
+
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(gridCols),
+                    state = gridState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 560.dp),
+                        .widthIn(max = contentMaxWidth),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // 顶排 3 列长方体：2×2×3 / 3×2×1 / 3×3×2
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        listOf(PuzzleId.CUBOID_2X2X3, PuzzleId.CUBOID_3X2X1, PuzzleId.CUBOID_3X3X2).forEach { pid ->
-                            Frameless3DPuzzleItem(
-                                puzzleId = pid,
-                                selected = selectedPuzzle == pid,
-                                thumbs = thumbs,
-                                onClick = {
-                                    selectedPatternId = null
-                                    onSelectPuzzle(pid)
-                                },
-                                modifier = Modifier.weight(1f)
+                    // 上半区：6 款魔方无框陈列（折叠大屏下居中限宽 560dp 保持黄金比例不拉扁）
+                    item(key = "header_puzzles", span = { GridItemSpan(maxLineSpan) }) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .widthIn(max = 560.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                // 顶排 3 列长方体：2×2×3 / 3×2×1 / 3×3×2
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf(PuzzleId.CUBOID_2X2X3, PuzzleId.CUBOID_3X2X1, PuzzleId.CUBOID_3X3X2).forEach { pid ->
+                                        Frameless3DPuzzleItem(
+                                            puzzleId = pid,
+                                            selected = selectedPuzzle == pid,
+                                            thumbs = thumbs,
+                                            onClick = {
+                                                selectedPatternId = null
+                                                onSelectPuzzle(pid)
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+
+                                // 中排非对称 C 位：左超大 3×3 + 右上下堆叠 Void & 2×2
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Frameless3DPuzzleItem(
+                                        puzzleId = PuzzleId.CUBE_3X3,
+                                        selected = selectedPuzzle == PuzzleId.CUBE_3X3,
+                                        thumbs = thumbs,
+                                        onClick = {
+                                            selectedPatternId = null
+                                            onSelectPuzzle(PuzzleId.CUBE_3X3)
+                                        },
+                                        modifier = Modifier.weight(1.58f)
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Frameless3DPuzzleItem(
+                                            puzzleId = PuzzleId.VOID_3X3,
+                                            selected = selectedPuzzle == PuzzleId.VOID_3X3,
+                                            thumbs = thumbs,
+                                            onClick = {
+                                                selectedPatternId = null
+                                                onSelectPuzzle(PuzzleId.VOID_3X3)
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Frameless3DPuzzleItem(
+                                            puzzleId = PuzzleId.CUBE_2X2,
+                                            selected = selectedPuzzle == PuzzleId.CUBE_2X2,
+                                            thumbs = thumbs,
+                                            onClick = {
+                                                selectedPatternId = null
+                                                onSelectPuzzle(PuzzleId.CUBE_2X2)
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 原版极简杂志分隔标尺（严禁增删多余分类条）
+                    item(key = "header_patterns_divider", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "PATTERNS",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 1.6.sp,
+                                color = KiriColors.Ink
+                            )
+                            Box(modifier = Modifier.weight(1f).height(1.dp).background(KiriColors.DividerLine))
+                            Text(
+                                text = patternSectionLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = KiriColors.InkSub
                             )
                         }
                     }
 
-                    // 中排非对称 C 位：左超大 3×3 + 右上下堆叠 Void & 2×2
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Frameless3DPuzzleItem(
-                            puzzleId = PuzzleId.CUBE_3X3,
-                            selected = selectedPuzzle == PuzzleId.CUBE_3X3,
+                    // 对称呼吸感真 3D 悬浮花式懒加载网格（无全局位移弹簧动画，稳跑 120fps）
+                    items(
+                        items = patterns,
+                        key = { it.id },
+                        contentType = { "pattern_thumb_card" }
+                    ) { pattern ->
+                        Frameless3DPatternItem(
+                            pattern = pattern,
+                            selected = selectedPattern?.id == pattern.id,
                             thumbs = thumbs,
                             onClick = {
-                                selectedPatternId = null
-                                onSelectPuzzle(PuzzleId.CUBE_3X3)
+                                selectedPatternId = if (selectedPatternId == pattern.id) null else pattern.id
                             },
-                            modifier = Modifier.weight(1.58f)
+                            modifier = Modifier.fillMaxWidth()
                         )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Frameless3DPuzzleItem(
-                                puzzleId = PuzzleId.VOID_3X3,
-                                selected = selectedPuzzle == PuzzleId.VOID_3X3,
-                                thumbs = thumbs,
-                                onClick = {
-                                    selectedPatternId = null
-                                    onSelectPuzzle(PuzzleId.VOID_3X3)
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Frameless3DPuzzleItem(
-                                puzzleId = PuzzleId.CUBE_2X2,
-                                selected = selectedPuzzle == PuzzleId.CUBE_2X2,
-                                thumbs = thumbs,
-                                onClick = {
-                                    selectedPatternId = null
-                                    onSelectPuzzle(PuzzleId.CUBE_2X2)
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
-
-                    // 原版极简杂志分隔标尺
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "PATTERNS",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Black,
-                            letterSpacing = 1.6.sp,
-                            color = KiriColors.Ink
-                        )
-                        Box(modifier = Modifier.weight(1f).height(1.dp).background(KiriColors.DividerLine))
-                        Text(
-                            text = patternSectionLabel,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = KiriColors.InkSub
-                        )
-                    }
-
-                    // 3 列对称呼吸感真 3D 悬浮花式陈列阵（零外框、零步数黑标）
-                    val rows = remember(patterns) { patterns.chunked(3) }
-                    rows.forEach { rowItems ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            rowItems.forEach { pattern ->
-                                Frameless3DPatternItem(
-                                    pattern = pattern,
-                                    selected = selectedPattern?.id == pattern.id,
-                                    thumbs = thumbs,
-                                    onClick = {
-                                        selectedPatternId = if (selectedPatternId == pattern.id) null else pattern.id
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            repeat(3 - rowItems.size) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
-                        }
                     }
 
                     // 当底栏浮出时预留底部滚动呼吸空间，防止末行花式被遮挡
-                    Spacer(modifier = Modifier.height(if (selectedPattern != null) 128.dp else 24.dp))
+                    item(key = "footer_spacer", span = { GridItemSpan(maxLineSpan) }) {
+                        Spacer(modifier = Modifier.height(if (selectedPattern != null) 128.dp else 24.dp))
+                    }
                 }
             }
         }
 
-        // 静谧浮出双动作条：仅选中花式时从底部平滑浮现，宽屏/折叠屏居中限宽
+        // 静谧浮出双动作条：仅选中花式时从底部平滑浮现，宽屏/折叠屏居中限宽不拉扁
         AnimatedVisibility(
             visible = selectedPattern != null,
             enter = fadeIn() + slideInVertically { it / 2 },
@@ -376,14 +428,19 @@ fun GalleryOverlay(
                                 showCrimsonTriangle = true,
                                 enabled = !isSolving,
                                 height = 48.dp,
-                                contentDesc = "从当前态求解直达「${active.name}」",
-                                onClick = {
+                                contentDesc = "扫描实物直达「${active.name}」，长按从当前态直达",
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     selectedPatternId = null
                                     onSolveDirectPattern(active)
+                                },
+                                onClick = {
+                                    selectedPatternId = null
+                                    onScanDirectPattern(active)
                                 }
                             ) {
                                 Text(
-                                    text = if (isSolving) "计算中…" else "从当前态直达",
+                                    text = if (isSolving) "计算中…" else "扫描实物直达",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Black,
                                     letterSpacing = 1.sp,

@@ -102,9 +102,9 @@ object LabColorResolver {
         val (_, s, v) = ColorScience.labToHsv(adjLab)
         val cAb = ColorScience.chroma(adjLab)
 
-        // 硬性白块护城河：彻底杜绝冷光高光白或冷蓝阴影白落入蓝色/绿色分类
-        val isWhiteByLab = (s < 0.28 || cAb < 20.0) && adjLab.l > 42.0 && v > 0.28
-        val isShadowNeutralWhite = (s < 0.30 && cAb < 22.0 && v > 0.28)
+        // 硬性白块护城河：严格中性白快捷通道（双条件同时满足），彻底杜绝暗蓝/冷蓝阴影被短路判白
+        val isWhiteByLab = (s < 0.25 && cAb < 18.0) && adjLab.l > 46.0 && v > 0.30
+        val isShadowNeutralWhite = (s < 0.22 && cAb < 15.0 && adjLab.l > 34.0 && v > 0.28)
         if (isWhiteByLab || isShadowNeutralWhite) {
             return StickerColor.W
         }
@@ -137,7 +137,7 @@ object LabColorResolver {
         val dL = lab.l - proto.l
         val da = lab.a - proto.a
         // 暖光台灯下鲜红 (L* <= 55, a* >= 54) 的 b* 会被整体抬高，但低明度 + 极高红轴 a* 决定了其物理本质仍是鲜红
-        val isWarmShiftedDeepRed = (color == StickerColor.R && lab.l <= 55.0 && lab.a >= 54.0 && lab.b > proto.b)
+        val isWarmShiftedDeepRed = (color == StickerColor.R && lab.l <= 55.0 && lab.l <= proto.l + 5.0 && lab.a >= 54.0 && lab.b > proto.b)
         val rawDb = lab.b - proto.b
         val db = if (isWarmShiftedDeepRed) rawDb * 0.35 else rawDb
         val c1 = ColorScience.chroma(lab)
@@ -160,8 +160,21 @@ object LabColorResolver {
                 1.8 * hueTerm * hueTerm
         )
         // 高饱和非白块额外远离白色原型，防止浅荧光黄在高光下误吸附至白
-        if (color == StickerColor.W && c1 > 32.0) {
-            dist += 18.0
+        if (color == StickerColor.W) {
+            // 补偿白色原型 hueTerm=0 的距离偏置，防止阴天暗蓝/暗红掉入中低色度区被白块吸走
+            if (c1 > 18.0) {
+                dist += (c1 - 18.0) * 1.6
+            }
+            // 明显比白原型暗且带色度的色块，严禁吸附到白色
+            if (lab.l < proto.l - 16.0 && c1 > 14.0) {
+                dist += 25.0
+            }
+            // 暗光下绝对色度 C_ab 会塌缩，但 HSV 饱和度 S 不受亮度影响：
+            // 明显暗于白原型且高饱和的有彩色块（如阴天深蓝），严禁被白块吸走
+            val (_, s1, _) = ColorScience.labToHsv(lab)
+            if (lab.l < 52.0 && s1 > 0.38 && c1 > 6.0) {
+                dist += 40.0 + (s1 - 0.38) * 80.0
+            }
         }
         return dist
     }
@@ -202,6 +215,26 @@ object LabColorResolver {
     }
 
     /**
+     * 同面光照平面归一化：用本面已锁定中心块的实测 Lab 与其标准参考 Lab 的亮度比，
+     * 把整面所有格子对齐到同一受光基准（钳制增益，防止极端噪点把整面拉飞）。
+     * 仅作用于 L* 与色度幅值，不改变色相，用于消除「不同面倾斜受光不均」造成的明暗差。
+     */
+    private fun normalizeLabByFaceCenter(
+        lab: LabColor,
+        measuredCenterLab: LabColor,
+        referenceCenterLab: LabColor
+    ): LabColor {
+        val rawGain = referenceCenterLab.l / measuredCenterLab.l.coerceAtLeast(18.0)
+        val lGain = rawGain.coerceIn(0.72, 1.38)
+        val chromaGain = (0.76 + 0.24 * lGain).coerceIn(0.85, 1.12)
+        return LabColor(
+            l = (lab.l * lGain).coerceIn(0.0, 100.0),
+            a = lab.a * chromaGain,
+            b = lab.b * chromaGain
+        )
+    }
+
+    /**
      * 单帧实时分类整面（含「当前帧活体中心同步接管」专克同面黄橙同框误判）：
      * - 先分类中心块，若稳妥判为 6 色之一则立即以该实测中心 Lab 作为本帧临时活体锚点；
      * - 再用该活体锚点表 + 防黄吞橙护栏（若 a* 比中心黄块高出 > 20 严禁判黄）分类其余格！
@@ -220,32 +253,74 @@ object LabColorResolver {
 
         val framePalette = LinkedHashMap<StickerColor, LabColor>(baseLivePalette)
         var centerColor: StickerColor? = null
+        // 同面光照平面归一化基准（仅当中心块稳妥分类且未过曝时建立）
+        var faceNormMeasuredLab: LabColor? = null
+        var faceNormRefLab: LabColor? = null
 
         if (hasCenter) {
             val centerSample = standardOrderedSamples[4]
             if (centerSample != null) {
                 centerColor = classifyPreviewColor(centerSample.lab, framePalette, wbShiftA, wbShiftB)
                 if (!centerSample.isOverexposed) {
+                    val refCenter = baseLivePalette[centerColor]
+                    if (refCenter != null) {
+                        faceNormMeasuredLab = centerSample.lab
+                        faceNormRefLab = refCenter
+                    }
                     val adjCenterLab = LabColor(
                         centerSample.lab.l,
                         centerSample.lab.a - wbShiftA,
                         centerSample.lab.b - wbShiftB
                     )
-                    // 计算当前活体中心相对基准锚点的环境色温 b* 漂移（如暖黄台灯导致整面偏黄），
-                    // 温和联动补偿其余非白锚点，防止暖光下真红因 b* 抬高漂向橙色
                     val prevAnchor = framePalette[centerColor]
                     if (prevAnchor != null && centerColor != StickerColor.W) {
-                        val envShiftB = (adjCenterLab.b - prevAnchor.b).coerceIn(-18.0, 22.0)
-                        if (abs(envShiftB) >= 6.0) {
+                        val lRatio = (adjCenterLab.l / prevAnchor.l.coerceAtLeast(1.0)).coerceIn(0.45, 1.0)
+                        if (lRatio < 0.85) {
+                            // 阴天/暗光欠曝态：色度整体缩水而非环境偏蓝 → 同步缩放其余非白锚点
+                            val chromaScale = 0.35 + 0.65 * lRatio
                             for (c in StickerColor.entries) {
                                 if (c == centerColor || c == StickerColor.W) continue
                                 val p = framePalette[c] ?: continue
-                                framePalette[c] = LabColor(p.l, p.a, p.b + envShiftB * 0.65)
+                                framePalette[c] = LabColor(p.l * lRatio, p.a * chromaScale, p.b * chromaScale)
+                            }
+                        } else {
+                            // 正常亮度下保留原有暖光 envShiftB 补偿逻辑，但禁止负向偏移把蓝色锚点越推越负
+                            // 计算当前活体中心相对基准锚点的环境色温 b* 漂移（如暖黄台灯导致整面偏黄），
+                            // 温和联动补偿其余非白锚点，防止暖光下真红因 b* 抬高漂向橙色
+                            val envShiftB = (adjCenterLab.b - prevAnchor.b).coerceIn(-18.0, 22.0)
+                            if (abs(envShiftB) >= 6.0) {
+                                for (c in StickerColor.entries) {
+                                    if (c == centerColor || c == StickerColor.W) continue
+                                    if (c == StickerColor.B && envShiftB < 0.0) continue
+                                    val p = framePalette[c] ?: continue
+                                    framePalette[c] = LabColor(p.l, p.a, p.b + envShiftB * 0.65)
+                                }
+                            }
+                        }
+                    } else if (prevAnchor != null && centerColor == StickerColor.W) {
+                        // 阴天/暗光下按白中心块亮度同步缩放其余 5 色锚点（强光下 lRatio 收敛到 1.0 不触发）
+                        val lRatio = (adjCenterLab.l / prevAnchor.l.coerceAtLeast(1.0)).coerceIn(0.50, 1.0)
+                        if (lRatio < 0.88) {
+                            val chromaScale = 0.35 + 0.65 * lRatio
+                            for (c in StickerColor.entries) {
+                                if (c == StickerColor.W) continue
+                                val p = framePalette[c] ?: continue
+                                framePalette[c] = LabColor(p.l * lRatio, p.a * chromaScale, p.b * chromaScale)
                             }
                         }
                     }
                     // 直接用本帧实测中心 Lab 接管该色临时活体锚点（同面相对色差最精准）
                     framePalette[centerColor] = adjCenterLab
+                    if (centerColor == StickerColor.R) {
+                        val baseO = framePalette[StickerColor.O]
+                        if (baseO != null) {
+                            framePalette[StickerColor.O] = LabColor(
+                                l = maxOf(baseO.l, adjCenterLab.l + 13.0),
+                                a = maxOf(baseO.a, adjCenterLab.a - 8.0),
+                                b = maxOf(baseO.b, adjCenterLab.b + 14.0)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -256,7 +331,15 @@ object LabColorResolver {
             } else if (hasCenter && idx == 4 && centerColor != null) {
                 centerColor
             } else {
-                classifyPreviewColor(sample.lab, framePalette, wbShiftA, wbShiftB)
+                // 同面光照平面归一化：其余 8 格统一对齐到本面中心块的受光基准，消除面内/面间明暗差
+                val measuredCenter = faceNormMeasuredLab
+                val refCenter = faceNormRefLab
+                val cellLab = if (measuredCenter != null && refCenter != null) {
+                    normalizeLabByFaceCenter(sample.lab, measuredCenter, refCenter)
+                } else {
+                    sample.lab
+                }
+                classifyPreviewColor(cellLab, framePalette, wbShiftA, wbShiftB)
             }
         }
     }
@@ -359,12 +442,33 @@ object LabColorResolver {
 
         // 2. L2 全局颜色数量守恒最优分配（加权红-橙色相角 Lab 距离 + 匈牙利算法）
         val expectedCounts = expectedColorCounts(puzzleId)
+        // 同面光照平面归一化基准：face → (该面中心色, 该面实测中心 Lab)；无中心魔方为空，保持原始 Lab
+        val faceCenterAnchors = LinkedHashMap<Face, Pair<StickerColor, LabColor>>(6)
+        for ((centerKey, centerCol) in lockedCenters) {
+            if (centerKey.row != 1 || centerKey.col != 1) continue
+            val measuredCenterLab = sampleMap[centerKey]?.lab ?: continue
+            faceCenterAnchors[centerKey.face] = centerCol to measuredCenterLab
+        }
         val costMatrixByCell = LinkedHashMap<CellKey, DoubleArray>(allCells.size)
         for (cell in allCells) {
-            val lab = sampleMap[cell]!!.lab
+            val rawLab = sampleMap[cell]!!.lab
+            val anchor = faceCenterAnchors[cell.face]
+            val refCenter = if (anchor != null) referencePalette[anchor.first] else null
+            val normLab = if (anchor != null && refCenter != null) {
+                normalizeLabByFaceCenter(rawLab, anchor.second, refCenter)
+            } else {
+                rawLab
+            }
             val costs = DoubleArray(6) { ci ->
                 val color = StickerColor.entries[ci]
-                weightedColorCost(lab, prototypes[color] ?: referencePalette[color]!!, color)
+                val baseProto = prototypes[color] ?: referencePalette[color]!!
+                // 该色正是本面中心色时，原型同步换成归一化后的中心 Lab，保证与格子处于同一参照系
+                val proto = if (anchor != null && refCenter != null && color == anchor.first) {
+                    normalizeLabByFaceCenter(baseProto, anchor.second, refCenter)
+                } else {
+                    baseProto
+                }
+                weightedColorCost(normLab, proto, color)
             }
             costMatrixByCell[cell] = costs
         }

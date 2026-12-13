@@ -149,7 +149,7 @@ object ColorScience {
         if (labs.isEmpty()) return 0.0 to 0.0
         val whiteCandidates = labs.filter { lab ->
             val (_, s, v) = labToHsv(lab)
-            (s < 0.30 || chroma(lab) < 22.0) && v > 0.35
+            (s < 0.28 && chroma(lab) < 22.0) && v > 0.35
         }.sortedByDescending { it.l }
         if (whiteCandidates.isEmpty()) return 0.0 to 0.0
         val topCount = max(1, (whiteCandidates.size * 0.40).roundToInt())
@@ -453,8 +453,9 @@ object CellPixelSampler {
             val lab = ColorScience.rgbToLab(r, g, b)
             allLabs.add(lab)
 
-            // 剔除极暗黑缝像素（L < 14）与高光过曝像素
-            if (!isClippedSpecular && lab.l >= 14.0) {
+            // 剔除高光过曝像素与无色纯黑缝隙（保留阴天高饱和深蓝等暗色贴纸像素）
+            val isDarkNeutralGap = lab.l < 14.0 && lab.b > -6.0 && (maxC - minC) < 18
+            if (!isClippedSpecular && !isDarkNeutralGap) {
                 cleanLabs.add(lab)
             }
         }

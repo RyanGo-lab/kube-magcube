@@ -120,14 +120,14 @@ data class EffectiveMotionTiming(
 data class MagCubeUiState(
     val puzzleId: PuzzleId = PuzzleId.CUBE_3X3,
     val finishMode: FinishMode = FinishMode.MATTE,
-    val renderQuality: RenderQuality = RenderQuality.Q_2K,
+    val renderQuality: RenderQuality = RenderQuality.Q_4K,
     val foldLayoutMode: FoldLayoutMode = FoldLayoutMode.SPLIT,
-    val audioMode: AudioMode = AudioMode.TOY,
+    val audioMode: AudioMode = AudioMode.MAGNET,
     val playSpeed: PlaySpeed = PlaySpeed.NORMAL,
-    val beginnerMode: Boolean = false,
+    val beginnerMode: Boolean = true,
     val beginnerSpeed: BeginnerSpeed = BeginnerSpeed.LOW,
     val layerSwipeEnabled: Boolean = true,
-    val autoCam: Boolean = true,
+    val autoCam: Boolean = false,
     val isScrambled: Boolean = false,
     val scrambleMoveCount: Int = 0,
     val isScrambling: Boolean = false,
@@ -139,6 +139,7 @@ data class MagCubeUiState(
     val popNonce: Int = 0,
     val previewingPattern: PatternEntry? = null,
     val guideTargetPatternName: String? = null,
+    val scanTargetPattern: PatternEntry? = null,
     val galleryOpen: Boolean = false,
     val settingsOpen: Boolean = false,
     val inputOpen: Boolean = false,
@@ -214,14 +215,14 @@ class MagCubeViewModel(application: Application) : AndroidViewModel(application)
         return MagCubeUiState(
             puzzleId = pid,
             finishMode = FinishMode.fromId(prefs.getString("finish", "matte")),
-            renderQuality = RenderQuality.fromId(prefs.getString("quality", "2k")),
+            renderQuality = RenderQuality.fromId(prefs.getString("quality", "4k")),
             foldLayoutMode = FoldLayoutMode.fromId(prefs.getString("foldLayout", "split")),
-            audioMode = AudioMode.fromId(prefs.getString("audio", "toy")),
+            audioMode = AudioMode.fromId(prefs.getString("audio", "magnet")),
             playSpeed = PlaySpeed.fromId(prefs.getString("speed", "normal")),
-            beginnerMode = prefs.getBoolean("beginnerMode", false),
+            beginnerMode = prefs.getBoolean("beginnerMode", true),
             beginnerSpeed = BeginnerSpeed.fromId(prefs.getString("beginnerSpeed", "low")),
             layerSwipeEnabled = prefs.getBoolean("layerSwipeEnabled", true),
-            autoCam = prefs.getBoolean("autoCam", true),
+            autoCam = prefs.getBoolean("autoCam", false),
             inputDraft = draft,
             colorConfig = colorCfg,
             solverTablesReady = Min2PhaseEngine.isReady()
@@ -334,20 +335,73 @@ class MagCubeViewModel(application: Application) : AndroidViewModel(application)
                 settingsOpen = false,
                 colorConfigDialogOpen = false,
                 guideTargetPatternName = null,
+                scanTargetPattern = null,
                 inputDraft = freshDraft
             )
         }
     }
 
+    /**
+     * 展厅短按「扫描实物直达」：携带目标花式进入相机扫码识别流程（保留主舞台原魔方状态，供中途点「当前态直达」无缝兜底）。
+     */
+    fun openInputForPattern(pattern: PatternEntry) {
+        val st = _uiState.value
+        if (st.isScrambling || st.isSolving) return
+        if (st.previewingPattern != null) {
+            exitPatternPreview(silent = true)
+        }
+        audioEngine.playClick()
+        stopPlaying()
+        cancelActiveAnim(commit = true)
+        val freshDraft = createFreshInputDraft(
+            puzzleId = pattern.puzzleId,
+            mode = InputMode.CAMERA,
+            paintColor = _uiState.value.inputDraft.activePaintColor
+        )
+        InputDraftStore.clearDraft(prefs, pattern.puzzleId)
+        _uiState.update {
+            it.copy(
+                inputOpen = true,
+                inputSessionNonce = it.inputSessionNonce + 1,
+                galleryOpen = false,
+                settingsOpen = false,
+                colorConfigDialogOpen = false,
+                guideTargetPatternName = null,
+                scanTargetPattern = pattern,
+                inputDraft = freshDraft
+            )
+        }
+    }
+
+    /**
+     * 相机扫码页兜底按钮「当前态直达」：立即关闭并释放相机预览，直接携带目标花式走原本「从当前态直达」计算与引导流程。
+     */
+    fun fallbackDirectFromScan() {
+        val target = _uiState.value.scanTargetPattern ?: return
+        val draftPid = _uiState.value.inputDraft.puzzleId
+        InputDraftStore.clearDraft(prefs, draftPid)
+        val freshDraft = createFreshInputDraft(_uiState.value.puzzleId)
+        _uiState.update {
+            it.copy(
+                inputOpen = false,
+                colorConfigDialogOpen = false,
+                scanTargetPattern = null,
+                inputDraft = freshDraft
+            )
+        }
+        solveDirectToPattern(target)
+    }
+
     fun closeInput() {
         audioEngine.playClick()
         val pid = _uiState.value.puzzleId
-        InputDraftStore.clearDraft(prefs, pid)
+        InputDraftStore.clearDraft(prefs, _uiState.value.inputDraft.puzzleId)
         val freshDraft = createFreshInputDraft(pid)
         _uiState.update {
             it.copy(
                 inputOpen = false,
                 colorConfigDialogOpen = false,
+                scanTargetPattern = null,
                 inputDraft = freshDraft
             )
         }
@@ -695,11 +749,14 @@ class MagCubeViewModel(application: Application) : AndroidViewModel(application)
                 val clearedDraft = createFreshInputDraft(pid, mode = draft.activeMode, paintColor = draft.activePaintColor)
                 InputDraftStore.clearDraft(prefs, pid)
 
+                val targetPattern = _uiState.value.scanTargetPattern
                 val solvedNow = rebuilt.isSolved()
                 _uiState.update {
                     it.copy(
+                        puzzleId = pid,
                         inputOpen = false,
                         colorConfigDialogOpen = false,
+                        scanTargetPattern = null,
                         isScrambled = !solvedNow,
                         isGuiding = false,
                         isPlaying = false,
@@ -708,9 +765,18 @@ class MagCubeViewModel(application: Application) : AndroidViewModel(application)
                         inputDraft = clearedDraft
                     )
                 }
+                if (pid != st.puzzleId) {
+                    savePrefs(_uiState.value)
+                }
                 renderRequester?.invoke()
 
-                if (solvedNow) {
+                if (targetPattern != null) {
+                    // 展厅携带目标花式扫码完成：直接计算从实物当前态到目标花式的变换步骤并进入引导（即使实物为复原态也照常求解）
+                    if (audit.autoCorrectedCells.isNotEmpty()) {
+                        showToast("L3 自动纠偏 ${audit.autoCorrectedCells.size} 格，正在计算直达「${targetPattern.name}」…", 1800L)
+                    }
+                    solveCurrentModelToPattern(finalState, targetPattern)
+                } else if (solvedNow) {
                     audioEngine.playSolvedDual()
                     showToast("录入色态已处于复原态")
                 } else {
@@ -821,18 +887,26 @@ class MagCubeViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(settingsOpen = false) }
     }
 
+    fun updateGalleryVisiblePatternIds(patternIds: Collection<String>) {
+        OffscreenThumbRenderer.updateVisiblePatternIds(patternIds)
+    }
+
     private fun bakeGalleryThumbsIfNeeded() {
         val st = _uiState.value
         val colors = st.colorConfig.customHexColors
-        viewModelScope.launch(Dispatchers.Default) {
-            val bundle = try {
-                OffscreenThumbRenderer.getOrBake(st.finishMode, colors, getApplication<Application>().cacheDir)
-            } catch (_: Throwable) {
-                null
-            }
-            if (bundle != null) {
-                _uiState.update { it.copy(galleryThumbs = bundle) }
-            }
+        // 优先同步命中内存 LRU，第二次起 0ms 瞬显零白块
+        OffscreenThumbRenderer.peekMemoryBundle(st.finishMode, colors)?.let { memSnap ->
+            _uiState.update { it.copy(galleryThumbs = memSnap) }
+        }
+        val app = getApplication<Application>()
+        OffscreenThumbRenderer.loadAndWarmupAsync(
+            finishMode = st.finishMode,
+            customHexColors = colors,
+            filesDir = app.filesDir,
+            legacyCacheDir = app.cacheDir,
+            priorityPuzzleId = st.puzzleId
+        ) { bundle ->
+            _uiState.update { it.copy(galleryThumbs = bundle) }
         }
     }
 
@@ -970,6 +1044,10 @@ class MagCubeViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val currentState = modelRef.get().exportStandardState()
+        solveCurrentModelToPattern(currentState, pattern)
+    }
+
+    private fun solveCurrentModelToPattern(currentState: StandardCubeState, pattern: PatternEntry) {
         _uiState.update {
             it.copy(
                 galleryOpen = false,

@@ -40,7 +40,7 @@ class Round3FeaturesTest {
 
     @Test
     fun testPatternCatalogGenerationAndValidation() {
-        assertEquals(11, PatternCatalog.forPuzzle(PuzzleId.CUBE_3X3).size)
+        assertEquals(36, PatternCatalog.forPuzzle(PuzzleId.CUBE_3X3).size)
         assertEquals(3, PatternCatalog.forPuzzle(PuzzleId.CUBE_2X2).size)
         assertEquals(3, PatternCatalog.forPuzzle(PuzzleId.VOID_3X3).size)
 

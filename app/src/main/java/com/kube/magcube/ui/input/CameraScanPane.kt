@@ -119,7 +119,9 @@ fun CameraScanPane(
     cameraRotateDurationMs: Float,
     isWideLayout: Boolean,
     sessionResetNonce: Int,
+    showCompactResetAction: Boolean = false,
     onUndoLastFace: () -> Unit,
+    onResetScan: () -> Unit = {},
     onFaceConfirmed: (Face, List<CellSampleResult?>, Map<Int, StickerColor>) -> Unit,
     onSwitchToManual: () -> Unit,
     onOpenColorConfig: () -> Unit,
@@ -168,6 +170,8 @@ fun CameraScanPane(
     val lastEvAdjustMsRef = remember { AtomicLong(0L) }
     val cleanEvFramesRef = remember { AtomicInteger(0) }
     val evStabilizedRef = remember { AtomicBoolean(false) }
+    // 本轮是否已触发过「过曝降档」：一旦降过档，暗部提亮阈值收紧到 L* < 34，防止把刚压下去的高光又拉回来
+    val hasSteppedDownRef = remember { AtomicBoolean(false) }
 
     fun applyInitialNegativeExposure(cam: Camera?) {
         val c = cam ?: return
@@ -177,7 +181,7 @@ fun CameraScanPane(
             val step = exp.exposureCompensationStep.toFloat()
             if (step <= 1e-4f) return
             val range = exp.exposureCompensationRange
-            val target = (-1.2f / step).roundToInt().coerceIn(range.lower, range.upper)
+            val target = (0.0f / step).roundToInt().coerceIn(range.lower, range.upper)
             val floor = (-2.0f / step).roundToInt().coerceIn(range.lower, range.upper)
             c.cameraControl.setExposureCompensationIndex(target)
             currentEvIndexRef.set(target)
@@ -185,6 +189,7 @@ fun CameraScanPane(
             lastEvAdjustMsRef.set(System.currentTimeMillis())
             cleanEvFramesRef.set(0)
             evStabilizedRef.set(false)
+            hasSteppedDownRef.set(false)
         } catch (_: Throwable) {
         }
     }
@@ -490,6 +495,7 @@ fun CameraScanPane(
                                 if (camNow != null && !evStabilizedRef.get() && !draftNow.wbLocked) {
                                     if (anyBlownHighlight || anyRedClipped) {
                                         cleanEvFramesRef.set(0)
+                                        hasSteppedDownRef.set(true)
                                         val curIdx = currentEvIndexRef.get()
                                         val floorIdx = minEvIndexRef.get()
                                         if (curIdx > floorIdx && now - lastEvAdjustMsRef.get() >= 550L) {
@@ -502,7 +508,36 @@ fun CameraScanPane(
                                             }
                                         }
                                     } else {
-                                        if (cleanEvFramesRef.incrementAndGet() >= 6) {
+                                        // 暗部温和提亮：本帧所有有效格都干净（无过曝/无 R 通道削波）但整体偏暗时，逐档上调曝光
+                                        val validSamples = stdSamples.filterNotNull()
+                                        val maxOverRatio = validSamples.maxOfOrNull { it.overexposedRatio } ?: 0f
+                                        val maxRedClippedRatio = validSamples.maxOfOrNull { it.redClippedRatio } ?: 0f
+                                        val sortedL = validSamples.map { it.lab.l }.sorted()
+                                        val medianL = if (sortedL.isEmpty()) 100.0 else sortedL[sortedL.size / 2]
+                                        val steppedDown = hasSteppedDownRef.get()
+                                        val tooDark = (!steppedDown && medianL < 58.0) || (steppedDown && medianL < 44.0)
+                                        val exp = camNow.cameraInfo.exposureState
+                                        val step = exp.exposureCompensationStep.toFloat()
+                                        val range = exp.exposureCompensationRange
+                                        val curIdx = currentEvIndexRef.get()
+                                        val capIdx = if (step > 1e-4f) {
+                                            (1.5f / step).roundToInt().coerceIn(range.lower, range.upper)
+                                        } else {
+                                            curIdx
+                                        }
+                                        if (step > 1e-4f && maxOverRatio < 0.08f && maxRedClippedRatio < 0.15f && tooDark && curIdx < capIdx) {
+                                            cleanEvFramesRef.set(0)
+                                            if (now - lastEvAdjustMsRef.get() >= 350L) {
+                                                try {
+                                                    val upStep = (0.33f / step).roundToInt().coerceAtLeast(1)
+                                                    val nextIdx = (curIdx + upStep).coerceAtMost(capIdx)
+                                                    camNow.cameraControl.setExposureCompensationIndex(nextIdx)
+                                                    currentEvIndexRef.set(nextIdx)
+                                                    lastEvAdjustMsRef.set(now)
+                                                } catch (_: Throwable) {
+                                                }
+                                            }
+                                        } else if (cleanEvFramesRef.incrementAndGet() >= 6) {
                                             evStabilizedRef.set(true)
                                         }
                                     }
@@ -613,6 +648,26 @@ fun CameraScanPane(
                     ) {
                         Text(
                             text = "撤销",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KiriColors.White
+                        )
+                    }
+                }
+
+                if (showCompactResetAction && (draft.scannedFaces.isNotEmpty() || draft.filledCellCount > 0)) {
+                    Box(
+                        modifier = Modifier
+                            .background(KiriColors.Ink.copy(alpha = 0.74f))
+                            .border(1.dp, KiriColors.Crimson.copy(alpha = 0.85f))
+                            .clickable(role = Role.Button) {
+                                lastFlipTransition = null
+                                onResetScan()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "重置",
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = KiriColors.White
@@ -1096,9 +1151,14 @@ fun CameraXCompatPreview(
     DisposableEffect(lifecycleOwner, sessionKey) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         var boundProvider: ProcessCameraProvider? = null
+        var disposed = false
         val listener = Runnable {
             try {
                 val provider = providerFuture.get()
+                if (disposed) {
+                    provider.unbindAll()
+                    return@Runnable
+                }
                 boundProvider = provider
                 val preview = Preview.Builder().build().also {
                     it.surfaceProvider = previewView.surfaceProvider
@@ -1109,7 +1169,11 @@ fun CameraXCompatPreview(
                     .build()
                     .also { ia ->
                         ia.setAnalyzer(executor) { proxy ->
-                            latestAnalyze(proxy)
+                            if (disposed) {
+                                proxy.close()
+                            } else {
+                                latestAnalyze(proxy)
+                            }
                         }
                     }
 
@@ -1127,6 +1191,7 @@ fun CameraXCompatPreview(
         providerFuture.addListener(listener, ContextCompat.getMainExecutor(context))
 
         onDispose {
+            disposed = true
             try {
                 boundProvider?.unbindAll()
             } catch (_: Throwable) {

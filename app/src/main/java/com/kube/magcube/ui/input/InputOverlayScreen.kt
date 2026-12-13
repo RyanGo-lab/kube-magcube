@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,10 +30,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,10 +49,12 @@ import com.kube.magcube.camera.HumanDiagnosis
 import com.kube.magcube.camera.LabColorResolver
 import com.kube.magcube.camera.ScanRouteGuide
 import com.kube.magcube.core.model.Face
+import com.kube.magcube.core.model.PatternEntry
 import com.kube.magcube.core.model.StickerColor
 import com.kube.magcube.render.FinishMode
 import com.kube.magcube.ui.components.ChevronGlyph
 import com.kube.magcube.ui.components.KiriChamferKey
+import com.kube.magcube.ui.theme.ChamferShape
 import com.kube.magcube.ui.theme.KiriColors
 
 /**
@@ -67,6 +73,7 @@ fun InputOverlayScreen(
     sessionNonce: Int,
     colorConfigDialogOpen: Boolean,
     isWideLayout: Boolean,
+    targetPattern: PatternEntry? = null,
     onSetMode: (InputMode) -> Unit,
     onSelectCell: (CellKey) -> Unit,
     onSetActivePaintColor: (StickerColor) -> Unit,
@@ -79,6 +86,7 @@ fun InputOverlayScreen(
     onUndo: () -> Unit,
     onReset: () -> Unit,
     onSubmitSolve: () -> Unit,
+    onFallbackDirectPattern: () -> Unit = {},
     onOpenColorConfig: () -> Unit,
     onCloseColorConfig: () -> Unit,
     onUpdateSingleHex: (StickerColor, String) -> Unit,
@@ -130,10 +138,10 @@ fun InputOverlayScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .height(if (targetPattern != null) 56.dp else 54.dp)
+                        .padding(horizontal = 10.dp, vertical = if (targetPattern != null) 4.dp else 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (targetPattern != null && !isWideLayout) 6.dp else 8.dp)
                 ) {
                     // ← 返回
                     Row(
@@ -192,26 +200,63 @@ fun InputOverlayScreen(
                         }
                     }
 
-                    // 右上「重新启动」重置键
-                    Box(
-                        modifier = Modifier
-                            .height(38.dp)
-                            .border(1.8.dp, KiriColors.Ink)
-                            .background(KiriColors.White)
-                            .clickable(role = Role.Button) {
-                                localResetNonce++
-                                onReset()
+                    // 普通扫码或折叠屏宽屏保留右上「重新启动」重置键；直板机携花式扫码时重置移至紧凑控件位，顶栏右侧留给「当前态直达」
+                    if (targetPattern == null || isWideLayout) {
+                        Box(
+                            modifier = Modifier
+                                .height(38.dp)
+                                .border(1.8.dp, KiriColors.Ink)
+                                .background(KiriColors.White)
+                                .clickable(role = Role.Button) {
+                                    localResetNonce++
+                                    onReset()
+                                }
+                                .padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "重新启动",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                color = KiriColors.Crimson,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    // 仅从展厅携带目标花式进入相机扫码时显示：包豪斯切角墨黑兜底键「当前态直达」（热区 >= 44×44dp，直板/折叠双端对齐顶栏右侧）
+                    if (targetPattern != null) {
+                        val fallbackShape = remember { ChamferShape(6.dp) }
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .height(44.dp)
+                                .clickable(role = Role.Button, onClick = onFallbackDirectPattern)
+                                .semantics {
+                                    contentDescription = "停止扫码并从当前态直达「${targetPattern.name}」"
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .height(38.dp)
+                                    .clip(fallbackShape)
+                                    .background(KiriColors.Ink)
+                                    .padding(horizontal = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(modifier = Modifier.size(5.dp).background(KiriColors.Crimson))
+                                Text(
+                                    text = "当前态直达",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Black,
+                                    letterSpacing = 0.4.sp,
+                                    color = KiriColors.White,
+                                    maxLines = 1
+                                )
                             }
-                            .padding(horizontal = 9.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "重新启动",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Black,
-                            color = KiriColors.Crimson,
-                            maxLines = 1
-                        )
+                        }
                     }
                 }
 
@@ -248,7 +293,12 @@ fun InputOverlayScreen(
                                 cameraRotateDurationMs = cameraRotateDurationMs,
                                 isWideLayout = isWideLayout,
                                 sessionResetNonce = effectiveResetNonce,
+                                showCompactResetAction = targetPattern != null && !isWideLayout,
                                 onUndoLastFace = onUndo,
+                                onResetScan = {
+                                    localResetNonce++
+                                    onReset()
+                                },
                                 onFaceConfirmed = onCameraFaceCaptured,
                                 onSwitchToManual = { onSetMode(InputMode.MODEL_3D) },
                                 onOpenColorConfig = onOpenColorConfig,

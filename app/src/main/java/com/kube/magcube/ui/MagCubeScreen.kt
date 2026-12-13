@@ -378,7 +378,9 @@ fun MagCubeScreen(
                 onSelectPuzzle = { viewModel.selectPuzzle(it) },
                 onSwitchPuzzleKeepGallery = { viewModel.selectPuzzleKeepGallery(it) },
                 onPreviewPattern = { viewModel.previewPattern(it) },
+                onScanDirectPattern = { viewModel.openInputForPattern(it) },
                 onSolveDirectPattern = { viewModel.solveDirectToPattern(it) },
+                onVisiblePatternsChanged = { viewModel.updateGalleryVisiblePatternIds(it) },
                 onClose = { viewModel.closeGallery() }
             )
         }
@@ -414,6 +416,7 @@ fun MagCubeScreen(
                 sessionNonce = state.inputSessionNonce,
                 colorConfigDialogOpen = state.colorConfigDialogOpen,
                 isWideLayout = isFoldExpanded,
+                targetPattern = state.scanTargetPattern,
                 onSetMode = { viewModel.setInputMode(it) },
                 onSelectCell = { viewModel.selectInputCell(it) },
                 onSetActivePaintColor = { viewModel.setActivePaintColor(it) },
@@ -428,6 +431,7 @@ fun MagCubeScreen(
                 onUndo = { viewModel.undoInput() },
                 onReset = { viewModel.resetInputDraft() },
                 onSubmitSolve = { viewModel.runInputAuditAndSolve(autoSwitchToModelOnError = false) },
+                onFallbackDirectPattern = { viewModel.fallbackDirectFromScan() },
                 onOpenColorConfig = { viewModel.openColorConfigDialog() },
                 onCloseColorConfig = { viewModel.closeColorConfigDialog() },
                 onUpdateSingleHex = { c, h -> viewModel.updateSingleColorHex(c, h) },

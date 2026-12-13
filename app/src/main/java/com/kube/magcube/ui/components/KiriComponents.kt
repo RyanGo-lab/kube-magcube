@@ -4,9 +4,11 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -79,6 +81,7 @@ import kotlin.math.sqrt
  * 标志性倾斜 -6° 切角实体键（1:1 复刻 kiri_real_2.html 的 .kiri-key）。
  * 内部元素水平垂直严格居中并回正角度，触控热区 ≥ 44×44dp。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun KiriChamferKey(
     modifier: Modifier = Modifier,
@@ -87,28 +90,52 @@ fun KiriChamferKey(
     enabled: Boolean = true,
     height: Dp = 50.dp,
     contentDesc: String? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
     content: @Composable () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val shiftDp = if (pressed && enabled) 3.dp else 0.dp
-    val shadowDp = if (pressed && enabled) 1.dp else 4.dp
-    val bgColor = if (dark) KiriColors.Ink else KiriColors.White
+    // 禁用态直接复用按压态的沉底位置：本体向右下位移 3dp 贴住底面，不再浮在上面
+    val sunk = pressed || !enabled
+    val shiftDp = if (sunk) 3.dp else 0.dp
+    val shadowDp = if (pressed) 1.dp else 4.dp
+    // 禁用态改用直接指定的实色灰，避免外层整体低 alpha 造成边框发虚与底层阴影串色
+    val bgColor = when {
+        !enabled -> if (dark) Color(0xFF8F8D87) else Color(0xFFEDECE7)
+        dark -> KiriColors.Ink
+        else -> KiriColors.White
+    }
+    val borderColor = when {
+        !enabled -> if (dark) Color(0xFF6F6D68) else Color(0xFFB5B3AC)
+        else -> KiriColors.Ink
+    }
+
+    val pressModifier = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            role = Role.Button,
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+    } else {
+        Modifier.clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            role = Role.Button,
+            onClick = onClick
+        )
+    }
 
     Box(
         modifier = modifier
             .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
             .height(height)
-            .alpha(if (enabled) 1f else 0.35f)
             .semantics { if (contentDesc != null) contentDescription = contentDesc }
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick
-            )
+            .then(pressModifier)
             .drawBehind {
                 val skewX = -0.1051f // tan(-6 deg)
                 val c = 10.dp.toPx().coerceAtMost(min(size.width, size.height) * 0.42f)
@@ -138,16 +165,18 @@ fun KiriChamferKey(
                     close()
                 }
 
-                // 1) 偏移 (4dp, 4dp) 墨黑硬投影（按压态缩至 1dp）
-                drawPath(
-                    skewedChamferPath(0f, 0f, size.width, size.height, c, off + sh, off + sh),
-                    KiriColors.Ink
-                )
+                // 1) 偏移 (4dp, 4dp) 墨黑硬投影（按压态缩至 1dp）；禁用态完全不绘制，彻底消除外露立体阴影
+                if (enabled) {
+                    drawPath(
+                        skewedChamferPath(0f, 0f, size.width, size.height, c, off + sh, off + sh),
+                        KiriColors.Ink
+                    )
+                }
 
-                // 2) 墨黑切角外框
+                // 2) 切角外框（禁用态为实色灰框）
                 drawPath(
                     skewedChamferPath(0f, 0f, size.width, size.height, c, off, off),
-                    KiriColors.Ink
+                    borderColor
                 )
 
                 // 3) 内缩 2dp 白色或墨黑内底
@@ -162,8 +191,8 @@ fun KiriChamferKey(
                     bgColor
                 )
 
-                // 4) 暗色主按钮右上角绯红直角小三角
-                if (showCrimsonTriangle) {
+                // 4) 暗色主按钮右上角绯红直角小三角（禁用态不绘制）
+                if (showCrimsonTriangle && enabled) {
                     val triSize = 9.dp.toPx()
                     val rEdge = size.width - 5.dp.toPx()
                     val tEdge = 5.dp.toPx()
@@ -181,6 +210,8 @@ fun KiriChamferKey(
         Box(
             modifier = Modifier
                 .offset(x = shiftDp, y = shiftDp)
+                // 仅对文字/图标降灰，边框与底色保持实色，边缘干净不发虚
+                .alpha(if (enabled) 1f else if (dark) 0.85f else 0.45f)
                 .padding(horizontal = 8.dp),
             contentAlignment = Alignment.Center
         ) {
