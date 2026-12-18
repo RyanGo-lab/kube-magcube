@@ -19,9 +19,7 @@
 
 ## 01 / 产品体验
 
-**用手机扫完实体魔方的六面，屏幕上就有一个和它状态相同、可以转动的 3D 魔方。** 确认颜色后，跟着箭头一步步转动实体魔方，不用先背公式。手边没有魔方，也可以直接在手机上打乱、练习，还能挑战展厅里的花式图案。
-
-磁方是一个开源 Android 项目，适配直板机与折叠屏。扫描、采色、状态校验、求解和 3D 渲染都在设备上完成。**全程离线，零广告**，不声明 `INTERNET` 权限，也不依赖服务器或云端 API。
+磁方是一款纯离线、零广告的 Android 魔方视觉识别、求解与 3D 交互模拟器。应用不声明 `INTERNET` 权限；视觉检测、采色、状态校验、求解与渲染均在设备端完成，无需服务器或云端 API。
 
 支持六款方块系谜题：**3×3×3、2×2×2、2×2×3、3×2×1、3×3×2、Void 空心三阶**。
 
@@ -122,9 +120,7 @@ Debug APK 位于 `app/build/outputs/apk/debug/`。首次构建可能需要联网
 
 ## English
 
-**Scan all six faces of a physical cube to recreate its state as an interactive 3D model.** Confirm the colors, then follow the on-screen arrows to turn the physical cube one move at a time. No need to memorize notation first. You can also scramble, practice, and explore patterns without a physical cube.
-
-KUBE is an open-source Android app with layouts for phones and foldables. Scanning, color calibration, state validation, solving, and 3D rendering run on the device. **Fully offline and ad-free**, with no Android `INTERNET` permission or server dependency.
+**KUBE is an offline-first Android cube scanner, solver and interactive 3D simulator.** It brings camera-based recognition, color calibration, state validation, puzzle solving and animated guidance together on the device, without declaring the Android `INTERNET` permission or requiring a server.
 
 It supports six twisty puzzles: 3×3×3, 2×2×2, 2×2×3, 3×2×1, 3×3×2 and the hollow 3×3 (Void). Three shared-state input modes allow camera scanning, 3D manual entry and 2D net painting. The gallery includes 36 patterns for the 3×3, plus three each for the 2×2 and Void, with target-state solving and previews. The interface adapts to phones and foldables, using a 6:4 or stacked main stage and a dual-pane scanning workspace.
 
