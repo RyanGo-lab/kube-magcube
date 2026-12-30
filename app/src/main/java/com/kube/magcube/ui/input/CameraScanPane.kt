@@ -24,6 +24,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +48,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +61,8 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -96,6 +102,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -104,7 +112,7 @@ private val LockedOrangeColor = Color(0xFFFF7A00)
 
 /**
  * Round 2 定稿相机扫色工作台：
- * - 「顶部 U 起步 → 腰带绕圈 F→R→B→L → 底面 D」全 90° 顺手闭环 + 中心颜色重复防呆拦截
+ * - 「顶部 U 起步 → 腰带绕圈 F→R→B→L → 底面 D」全 90° 顺手闭环（重复中心颜色不拦截）
  * - CameraX 强制主动压曝 -1.2 EV + 动态防 R 通道爆表保护（下限 -2.0 EV）+ clipToBounds/clipToOutline 绝不遮挡顶栏
  * - 纯净取景窗（无闪光灯按钮、无 9 个调试小白圈、无顶部调试读数）
  * - 直板竖屏：上 50% 相机 / 下 50% 3D 魔方；折叠屏展开态：左 50% 3D 魔方 / 右 50% 相机取景窗
@@ -122,7 +130,7 @@ fun CameraScanPane(
     showCompactResetAction: Boolean = false,
     onUndoLastFace: () -> Unit,
     onResetScan: () -> Unit = {},
-    onFaceConfirmed: (Face, List<CellSampleResult?>, Map<Int, StickerColor>) -> Unit,
+    onFaceConfirmed: (Face, List<CellSampleResult?>, Map<Int, StickerColor>, List<StickerColor?>) -> Unit,
     onSwitchToManual: () -> Unit,
     onOpenColorConfig: () -> Unit,
     modifier: Modifier = Modifier
@@ -210,7 +218,6 @@ fun CameraScanPane(
     var smoothedViewBox by remember { mutableStateOf<NormRect?>(null) }
     var liveSmoothedColors by remember { mutableStateOf<List<StickerColor?>?>(null) }
     var hasOverexposed by remember { mutableStateOf(false) }
-    var duplicateCenterFace by remember { mutableStateOf<Face?>(null) }
     var detectorError by remember { mutableStateOf<String?>(null) }
 
     var editingCellIdx by remember(activeFace, puzzleId, sessionResetNonce) { mutableStateOf<Int?>(null) }
@@ -232,7 +239,15 @@ fun CameraScanPane(
         )
     }
     val modeFilter = remember { RollingModeColorFilter(windowSize = 4) }
-    val latestStdSamplesRef = remember { AtomicReference<List<CellSampleResult?>>(emptyList()) }
+    var visibleScan by remember { mutableStateOf<VisibleScanFrame?>(null) }
+    val pressedScan = remember { AtomicReference<FrozenScanFrame?>(null) }
+    val captureGeneration = remember { AtomicLong(0L) }
+    val pressScope = rememberCoroutineScope()
+    fun invalidateCapture() {
+        captureGeneration.incrementAndGet()
+        visibleScan = null
+        pressedScan.set(null)
+    }
     val lastAnalyzeMs = remember { AtomicLong(0L) }
     val pausedFlag = remember { AtomicBoolean(false) }
     val stateLockObj = remember { Any() }
@@ -271,7 +286,7 @@ fun CameraScanPane(
                     lockState = DetectionLockState.SEARCHING
                     smoothedViewBox = null
                     liveSmoothedColors = null
-                    duplicateCenterFace = null
+                    invalidateCapture()
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     pausedFlag.set(false)
@@ -290,12 +305,11 @@ fun CameraScanPane(
             stateMachine.resetToSearching(System.currentTimeMillis(), cooldownMs = 220L)
             modeFilter.reset()
         }
-        latestStdSamplesRef.set(emptyList())
+        invalidateCapture()
         lockState = DetectionLockState.SEARCHING
         smoothedViewBox = null
         liveSmoothedColors = null
         hasOverexposed = false
-        duplicateCenterFace = null
         editingCellIdx = null
         lastFlipTransition = null
         flipTransitionNonce = 0
@@ -324,7 +338,9 @@ fun CameraScanPane(
     val latestDraft by rememberUpdatedState(draft)
     val latestPreviewSize by rememberUpdatedState(previewSize)
     val latestCameraRef by rememberUpdatedState(cameraRef)
-    val latestManualCenterOverride by rememberUpdatedState(faceManualOverrides[4])
+    LaunchedEffect(activeFace, previewSize, isWideLayout) {
+        invalidateCapture()
+    }
 
     LaunchedEffect(draft.wbLocked, cameraRef) {
         val cam = cameraRef ?: return@LaunchedEffect
@@ -351,23 +367,35 @@ fun CameraScanPane(
     }
 
     val isLocked = lockState == DetectionLockState.LOCKED
-    val effectiveDuplicateCenter = remember(isLocked, duplicateCenterFace, latestManualCenterOverride, draft.scannedFaces, draft.faces) {
-        if (!isLocked) {
-            null
-        } else if (latestManualCenterOverride != null) {
-            draft.scannedFaces.firstOrNull { f ->
-                f != activeFace && draft.faces[f]?.getOrNull(4) == latestManualCenterOverride
+    val canContinue = isLocked && visibleScan?.face == activeFace && !draft.isAuditing
+    val displayedFrame by rememberUpdatedState(visibleScan)
+    val allowPress by rememberUpdatedState(canContinue)
+    val freezeOnPress = Modifier.pointerInput(activeFace, sessionResetNonce) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val frozen = if (allowPress) displayedFrame?.freeze(faceManualOverrides) else null
+            if (frozen != null) pressedScan.set(frozen)
+            var released = false
+            try {
+                released = waitForUpOrCancellation(PointerEventPass.Final) != null
+            } finally {
+                if (frozen != null) {
+                    if (!released) pressedScan.compareAndSet(frozen, null)
+                    else pressScope.launch {
+                        delay(150L)
+                        pressedScan.compareAndSet(frozen, null)
+                    }
+                }
             }
-        } else {
-            duplicateCenterFace
         }
     }
-    val canContinue = isLocked && effectiveDuplicateCenter == null
 
     val onConfirmContinue = {
-        val snap = latestStdSamplesRef.get()
-        if (canContinue && snap.size == stdRows * stdCols && snap.any { it != null }) {
-            val overridesCopy = faceManualOverrides.toMap()
+        val frame = pressedScan.getAndSet(null) ?: visibleScan?.freeze(faceManualOverrides)
+        if (!draft.isAuditing && frame != null &&
+            frame.matches(activeFace, captureGeneration.get(), stdRows * stdCols)) {
+            val snap = frame.samples
+            val overridesCopy = frame.edits
             val nextScanned = draft.scannedFaces + activeFace
             val nextFace = ScanRouteGuide.nextUnscannedFace(nextScanned, activeFace)
 
@@ -387,7 +415,7 @@ fun CameraScanPane(
             lockState = DetectionLockState.SEARCHING
             smoothedViewBox = null
             liveSmoothedColors = null
-            duplicateCenterFace = null
+            invalidateCapture()
             editingCellIdx = null
             faceManualOverrides.clear()
 
@@ -395,7 +423,7 @@ fun CameraScanPane(
                 lastFlipTransition = plan
                 flipTransitionNonce++
             }
-            onFaceConfirmed(activeFace, snap, overridesCopy)
+            onFaceConfirmed(activeFace, snap, overridesCopy, frame.colors)
         }
     }
 
@@ -417,11 +445,12 @@ fun CameraScanPane(
                 },
                 onAnalyzeFrame = { imageProxy ->
                     val now = System.currentTimeMillis()
-                    if (pausedFlag.get() || now - lastAnalyzeMs.get() < 45L) {
+                    if (pausedFlag.get() || pressedScan.get() != null || now - lastAnalyzeMs.get() < 45L) {
                         imageProxy.close()
                         return@CameraXCompatPreview
                     }
                     lastAnalyzeMs.set(now)
+                    val generation = captureGeneration.get()
 
                     try {
                         val vw = latestPreviewSize.width.toFloat()
@@ -449,7 +478,7 @@ fun CameraScanPane(
                         val snap: com.kube.magcube.camera.DetectionLockSnapshot
                         var filteredColors: List<StickerColor?>? = null
                         var overExp = false
-                        var dupFace: Face? = null
+                        var capturedSamples: List<CellSampleResult?>? = null
 
                         synchronized(stateLockObj) {
                             snap = stateMachine.update(rawDet, viewBox, now)
@@ -560,32 +589,23 @@ fun CameraScanPane(
                                 )
                                 val smoothedCols = modeFilter.pushFrame(rawClassified)
                                 filteredColors = smoothedCols
-                                latestStdSamplesRef.set(stdSamples)
-
-                                val centerSample = stdSamples.getOrNull(4)
-                                val centerColor = smoothedCols.getOrNull(4)
-                                dupFace = LabColorResolver.findDuplicateScannedCenter(
-                                    puzzleId = pid,
-                                    activeFace = face,
-                                    currentCenterLab = centerSample?.lab,
-                                    currentCenterColor = centerColor,
-                                    scannedFaces = draftNow.scannedFaces,
-                                    rawSamples = draftNow.rawSamples,
-                                    faces = draftNow.faces,
-                                    deltaEThreshold = 14.0
-                                )
+                                capturedSamples = stdSamples.toList()
                             } else {
                                 modeFilter.reset()
-                                latestStdSamplesRef.set(emptyList())
                             }
                         }
 
                         ContextCompat.getMainExecutor(context).execute {
+                            if (generation != captureGeneration.get() || pausedFlag.get() ||
+                                pressedScan.get() != null || face != latestActiveFace) return@execute
+                            val samples = capturedSamples
+                            val colors = filteredColors
+                            visibleScan = if (samples != null && colors != null)
+                                VisibleScanFrame(face, generation, samples, colors.toList()) else null
                             lockState = snap.state
                             smoothedViewBox = snap.smoothedViewBox
                             liveSmoothedColors = filteredColors
                             hasOverexposed = overExp
-                            duplicateCenterFace = dupFace
                         }
                     } finally {
                         imageProxy.close()
@@ -600,7 +620,6 @@ fun CameraScanPane(
                 camRows = camRows,
                 camCols = camCols,
                 isLocked = isLocked,
-                isDuplicateCenter = effectiveDuplicateCenter != null,
                 lockedViewBox = smoothedViewBox,
                 modifier = Modifier.fillMaxSize()
             )
@@ -619,7 +638,6 @@ fun CameraScanPane(
                         .border(
                             1.4.dp,
                             when {
-                                effectiveDuplicateCenter != null -> KiriColors.Crimson
                                 isLocked -> LockedOrangeColor
                                 else -> IdleCyanColor
                             }
@@ -642,6 +660,7 @@ fun CameraScanPane(
                             .border(1.dp, Color.White.copy(alpha = 0.55f))
                             .clickable(role = Role.Button) {
                                 lastFlipTransition = null
+                                invalidateCapture()
                                 onUndoLastFace()
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -662,6 +681,7 @@ fun CameraScanPane(
                             .border(1.dp, KiriColors.Crimson.copy(alpha = 0.85f))
                             .clickable(role = Role.Button) {
                                 lastFlipTransition = null
+                                invalidateCapture()
                                 onResetScan()
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -702,13 +722,11 @@ fun CameraScanPane(
             // 取景区下方状态提示
             val hintText = when {
                 detectorError != null -> detectorError!!
-                effectiveDuplicateCenter != null -> "该中心面已扫过，请按箭头翻到未扫面"
                 hasOverexposed && isLocked -> "局部反光略强，红橙微偏无需死磕，扫完 6 面自动纠偏"
                 isLocked -> "已锁定魔方 · 红橙微偏无需死磕，扫完 6 面自动纠偏"
                 else -> ScanRouteGuide.stepPrompt(activeFace, draft.scannedFaces.size)
             }
             val bannerBg = when {
-                effectiveDuplicateCenter != null -> KiriColors.Crimson.copy(alpha = 0.94f)
                 else -> KiriColors.Ink.copy(alpha = 0.72f)
             }
             Box(
@@ -720,7 +738,7 @@ fun CameraScanPane(
             ) {
                 Text(
                     text = hintText,
-                    fontSize = if (effectiveDuplicateCenter != null) 12.sp else 11.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Black,
                     color = KiriColors.White,
                     maxLines = 1,
@@ -753,7 +771,6 @@ fun CameraScanPane(
                 activeScanFace = activeFace,
                 liveFaceColors = mergedLiveColors,
                 faceOutlineColor = when {
-                    effectiveDuplicateCenter != null -> KiriColors.Crimson
                     isLocked -> LockedOrangeColor
                     else -> IdleCyanColor
                 },
@@ -789,7 +806,6 @@ fun CameraScanPane(
                         .border(
                             1.5.dp,
                             when {
-                                effectiveDuplicateCenter != null -> KiriColors.Crimson
                                 isLocked -> LockedOrangeColor
                                 else -> IdleCyanColor
                             }
@@ -798,14 +814,13 @@ fun CameraScanPane(
                 ) {
                     Text(
                         text = when {
-                            effectiveDuplicateCenter != null -> "重复面拦截"
                             isLocked -> "实时锁定 · ${ScanRouteGuide.shortFaceTag(activeFace)}"
                             else -> "待机搜寻 · ${ScanRouteGuide.shortFaceTag(activeFace)}"
                         },
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Black,
-                        color = if (effectiveDuplicateCenter != null) KiriColors.Crimson else KiriColors.Ink
+                        color = KiriColors.Ink
                     )
                 }
 
@@ -898,7 +913,7 @@ fun CameraScanPane(
                 ) {
                     val isLastFace = draft.scannedFaces.size >= 5 && activeFace !in draft.scannedFaces
                     KiriChamferKey(
-                        modifier = Modifier.width(196.dp),
+                        modifier = Modifier.width(196.dp).then(freezeOnPress),
                         dark = true,
                         showCrimsonTriangle = canContinue,
                         enabled = canContinue,
@@ -908,7 +923,6 @@ fun CameraScanPane(
                     ) {
                         Text(
                             text = when {
-                                !canContinue -> "已扫过 · 请翻面"
                                 isLastFace -> "完成求解 ↻"
                                 else -> "继续 ↻"
                             },
@@ -959,7 +973,7 @@ fun CameraScanPane(
                 ) {
                     if (isLocked) {
                         KiriChamferKey(
-                            modifier = Modifier.width(196.dp),
+                            modifier = Modifier.width(196.dp).then(freezeOnPress),
                             dark = true,
                             showCrimsonTriangle = canContinue,
                             enabled = canContinue,
@@ -969,7 +983,6 @@ fun CameraScanPane(
                         ) {
                             Text(
                                 text = when {
-                                    !canContinue -> "已扫过 · 请翻面"
                                     isLastFace -> "完成求解 ↻"
                                     else -> "继续 ↻"
                                 },
@@ -1010,7 +1023,6 @@ private fun PureViewfinderOverlay(
     camRows: Int,
     camCols: Int,
     isLocked: Boolean,
-    isDuplicateCenter: Boolean,
     lockedViewBox: NormRect?,
     modifier: Modifier = Modifier
 ) {
@@ -1042,7 +1054,6 @@ private fun PureViewfinderOverlay(
         drawRect(maskCol, Offset(activeRect.right, activeRect.top), Size((w - activeRect.right).coerceAtLeast(0f), activeRect.height))
 
         val lineColor = when {
-            isDuplicateCenter -> KiriColors.Crimson
             isLocked -> LockedOrangeColor
             else -> IdleCyanColor
         }

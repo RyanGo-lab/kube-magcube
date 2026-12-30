@@ -423,8 +423,8 @@ fun MagCubeScreen(
                 onPaintSelected = { viewModel.paintSelectedCell(it) },
                 onPaintCellDirect = { cell, col -> viewModel.paintCell(cell, col, autoAdvance = false) },
                 onSelectScanFace = { viewModel.selectScanFace(it) },
-                onCameraFaceCaptured = { face, samples, overrides ->
-                    viewModel.onCameraFaceCaptured(face, samples, overrides)
+                onCameraFaceCaptured = { face, samples, overrides, preview ->
+                    viewModel.onCameraFaceCaptured(face, samples, overrides, preview)
                 },
                 onQuickFixColor = { cell, col -> viewModel.applyQuickFixColor(cell, col) },
                 onDismissDiagnosis = { viewModel.dismissAuditDiagnosis() },

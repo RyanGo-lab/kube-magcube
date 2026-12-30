@@ -80,7 +80,7 @@ fun InputOverlayScreen(
     onPaintSelected: (StickerColor) -> Unit,
     onPaintCellDirect: (CellKey, StickerColor) -> Unit,
     onSelectScanFace: (Face) -> Unit,
-    onCameraFaceCaptured: (Face, List<CellSampleResult?>, Map<Int, StickerColor>) -> Unit,
+    onCameraFaceCaptured: (Face, List<CellSampleResult?>, Map<Int, StickerColor>, List<StickerColor?>) -> Unit,
     onQuickFixColor: (CellKey, StickerColor) -> Unit,
     onDismissDiagnosis: () -> Unit,
     onUndo: () -> Unit,

@@ -517,45 +517,49 @@ class MagCubeViewModel(application: Application) : AndroidViewModel(application)
     fun onCameraFaceCaptured(
         face: Face,
         samples: List<CellSampleResult?>,
-        manualColorOverrides: Map<Int, StickerColor> = emptyMap()
+        manualColorOverrides: Map<Int, StickerColor> = emptyMap(),
+        frozenPreview: List<StickerColor?>? = null
     ) {
         val st = _uiState.value
         val draft = st.inputDraft
         val pid = draft.puzzleId
         val (rows, cols) = pid.faceDims(face)
-        if (samples.size != rows * cols) return
+        if (draft.isAuditing || draft.activeScanFace != face || samples.size != rows * cols ||
+            (frozenPreview != null && frozenPreview.size != rows * cols)) return
 
         audioEngine.playClick()
         val prevSnap = draft.snapshot()
         val newUndo = (draft.undoStack + prevSnap).takeLast(60)
 
-        val basePalette = if (st.colorConfig.isCameraCalibrated) {
-            st.colorConfig.calibratedLabs
-        } else {
-            ColorScience.stickerlessReferenceLabPalette()
-        }
-        val livePalette = LabColorResolver.buildLivePaletteFromLockedCenters(
-            puzzleId = pid,
-            basePalette = basePalette,
-            scannedFaces = draft.scannedFaces,
-            rawSamples = draft.rawSamples,
-            faces = draft.faces
-        )
-        val allLabsForWb = ArrayList<LabColor>(64)
-        for (f in draft.scannedFaces) {
-            draft.rawSamples[f]?.forEach { s -> if (s != null) allLabsForWb.add(s.lab) }
-        }
-        samples.forEach { s -> if (s != null) allLabsForWb.add(s.lab) }
-        val (wbA, wbB) = ColorScience.estimateWhitePointShift(allLabsForWb)
+        val liveClassified = frozenPreview ?: run {
+            val basePalette = if (st.colorConfig.isCameraCalibrated) {
+                st.colorConfig.calibratedLabs
+            } else {
+                ColorScience.stickerlessReferenceLabPalette()
+            }
+            val livePalette = LabColorResolver.buildLivePaletteFromLockedCenters(
+                puzzleId = pid,
+                basePalette = basePalette,
+                scannedFaces = draft.scannedFaces,
+                rawSamples = draft.rawSamples,
+                faces = draft.faces
+            )
+            val allLabsForWb = ArrayList<LabColor>(64)
+            for (f in draft.scannedFaces) {
+                draft.rawSamples[f]?.forEach { s -> if (s != null) allLabsForWb.add(s.lab) }
+            }
+            samples.forEach { s -> if (s != null) allLabsForWb.add(s.lab) }
+            val (wbA, wbB) = ColorScience.estimateWhitePointShift(allLabsForWb)
 
-        val liveClassified = LabColorResolver.classifyFaceWithLiveCenter(
-            puzzleId = pid,
-            face = face,
-            standardOrderedSamples = samples,
-            baseLivePalette = livePalette,
-            wbShiftA = wbA,
-            wbShiftB = wbB
-        )
+            LabColorResolver.classifyFaceWithLiveCenter(
+                puzzleId = pid,
+                face = face,
+                standardOrderedSamples = samples,
+                baseLivePalette = livePalette,
+                wbShiftA = wbA,
+                wbShiftB = wbB
+            )
+        }
 
         val previewFaceColors = MutableList<StickerColor?>(rows * cols) { idx ->
             val r = idx / cols; val c = idx % cols

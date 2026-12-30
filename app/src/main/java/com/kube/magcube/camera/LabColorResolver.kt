@@ -208,6 +208,9 @@ object LabColorResolver {
             if (!hasCenter) continue
             val centerColor = faces[face]?.getOrNull(4) ?: continue
             val centerSample = rawSamples[face]?.getOrNull(4) ?: continue
+            // A tentative red/orange classification must not bias subsequent faces.
+            if (centerSample.isOverexposed || centerSample.sampleCount < 6 ||
+                ColorScience.deltaE2000(centerSample.lab, basePalette[centerColor] ?: continue) > 7.0) continue
             val base = out[centerColor] ?: ColorScience.stickerlessReferenceLabPalette()[centerColor]!!
             out[centerColor] = blendLiveAnchor(base, centerSample.lab, weight = 0.85)
         }
@@ -251,6 +254,8 @@ object LabColorResolver {
             (puzzleId == PuzzleId.CUBOID_3X3X2 && (face == Face.U || face == Face.D))) &&
             standardOrderedSamples.size == 9
 
+        val adjusted = if (puzzleId == PuzzleId.CUBE_3X3) ColorScience.recoverShadow(standardOrderedSamples)
+            else standardOrderedSamples
         val framePalette = LinkedHashMap<StickerColor, LabColor>(baseLivePalette)
         var centerColor: StickerColor? = null
         // 同面光照平面归一化基准（仅当中心块稳妥分类且未过曝时建立）
@@ -258,7 +263,7 @@ object LabColorResolver {
         var faceNormRefLab: LabColor? = null
 
         if (hasCenter) {
-            val centerSample = standardOrderedSamples[4]
+            val centerSample = adjusted[4]
             if (centerSample != null) {
                 centerColor = classifyPreviewColor(centerSample.lab, framePalette, wbShiftA, wbShiftB)
                 if (!centerSample.isOverexposed) {
@@ -325,7 +330,7 @@ object LabColorResolver {
             }
         }
 
-        return standardOrderedSamples.mapIndexed { idx, sample ->
+        return adjusted.mapIndexed { idx, sample ->
             if (sample == null) {
                 null
             } else if (hasCenter && idx == 4 && centerColor != null) {
@@ -342,42 +347,6 @@ object LabColorResolver {
                 classifyPreviewColor(cellLab, framePalette, wbShiftA, wbShiftB)
             }
         }
-    }
-
-    /**
-     * 中心颜色重复实时防呆检测（用于 3×3 全部 6 面及 3×3×2 的 U/D 中心面）：
-     * 若当前实时检测到的中心色与此前已锁定某面中心色分类相同且 ΔE2000 < 14.0，则返回该已扫面以拦截重扫。
-     */
-    fun findDuplicateScannedCenter(
-        puzzleId: PuzzleId,
-        activeFace: Face,
-        currentCenterLab: LabColor?,
-        currentCenterColor: StickerColor?,
-        scannedFaces: Set<Face>,
-        rawSamples: Map<Face, List<CellSampleResult?>>,
-        faces: Map<Face, List<StickerColor?>>,
-        deltaEThreshold: Double = 14.0
-    ): Face? {
-        if (currentCenterLab == null || currentCenterColor == null) return null
-        fun hasFixedCenter(f: Face): Boolean =
-            puzzleId == PuzzleId.CUBE_3X3 ||
-                (puzzleId == PuzzleId.CUBOID_3X3X2 && (f == Face.U || f == Face.D))
-
-        if (!hasFixedCenter(activeFace)) return null
-
-        for (prevFace in scannedFaces) {
-            if (prevFace == activeFace || !hasFixedCenter(prevFace)) continue
-            val prevColor = faces[prevFace]?.getOrNull(4) ?: continue
-            if (prevColor != currentCenterColor) continue
-            val prevLab = rawSamples[prevFace]?.getOrNull(4)?.lab
-            if (prevLab != null) {
-                val de = ColorScience.deltaE2000(currentCenterLab, prevLab)
-                if (de < deltaEThreshold) return prevFace
-            } else {
-                return prevFace
-            }
-        }
-        return null
     }
 
     /**
@@ -414,7 +383,9 @@ object LabColorResolver {
         val sampleMap = LinkedHashMap<CellKey, CellSampleResult>(54)
         for (face in Face.STANDARD_ORDER) {
             val (rows, cols) = puzzleId.faceDims(face)
-            val list = rawSamples[face]
+            val list = rawSamples[face]?.let {
+                if (puzzleId == PuzzleId.CUBE_3X3) ColorScience.recoverShadow(it) else it
+            }
             for (r in 0 until rows) {
                 for (c in 0 until cols) {
                     if (isVoidCenter(puzzleId, r, c)) continue

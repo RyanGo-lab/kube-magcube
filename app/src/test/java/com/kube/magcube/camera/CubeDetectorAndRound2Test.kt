@@ -143,24 +143,7 @@ class CubeDetectorAndRound2Test {
             assertTrue("[$symPid] Replayed remapped model must be solved", chk.isSolved())
         }
 
-        // 中心颜色重复实时防呆拦截校验
-        val whiteCenterLab = ColorScience.stickerlessReferenceLabPalette()[StickerColor.W]!!
-        val rawSamples = mapOf(
-            Face.U to List(9) { idx ->
-                if (idx == 4) CellSampleResult(whiteCenterLab, ColorScience.labToRgbInt(whiteCenterLab), 0f, false, 49) else null
-            }
-        )
-        val facesSoFar = mapOf(Face.U to List(9) { idx -> if (idx == 4) StickerColor.W else StickerColor.G })
-        val dup = LabColorResolver.findDuplicateScannedCenter(
-            puzzleId = PuzzleId.CUBE_3X3,
-            activeFace = Face.F,
-            currentCenterLab = LabColor(whiteCenterLab.l - 1.2, whiteCenterLab.a + 0.8, whiteCenterLab.b - 0.6),
-            currentCenterColor = StickerColor.W,
-            scannedFaces = setOf(Face.U),
-            rawSamples = rawSamples,
-            faces = facesSoFar
-        )
-        assertEquals("Duplicate scanned center must be intercepted", Face.U, dup)
+
     }
 
     /**

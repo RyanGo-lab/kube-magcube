@@ -70,6 +70,25 @@ object ColorScience {
         )
     }
 
+    // Estimate exposure from the brightest stickers, not the whole background.
+    // Never stretch a near-black signal or replace the stored measurements.
+    fun recoverShadow(samples: List<CellSampleResult?>): List<CellSampleResult?> {
+        val levels = samples.mapNotNull { it?.previewRgb }.map {
+            maxOf(it ushr 16 and 255,it ushr 8 and 255,it and 255)
+        }.sorted()
+        if (levels.size < 5) return samples
+        val bright = levels[levels.size-2]
+        if (bright !in 34..159) return samples
+        val gain = minOf(2.8, 184.0 / bright)
+        return samples.map { s ->
+            if (s == null) null else {
+                fun channel(shift: Int) = (((s.previewRgb ushr shift) and 255)*gain).roundToInt().coerceAtMost(255)
+                val lab = rgbToLab(channel(16),channel(8),channel(0))
+                s.copy(lab=lab,previewRgb=labToRgbInt(lab))
+            }
+        }
+    }
+
     fun rgbIntToLab(rgb: Int): LabColor {
         val r = (rgb ushr 16) and 0xFF
         val g = (rgb ushr 8) and 0xFF
