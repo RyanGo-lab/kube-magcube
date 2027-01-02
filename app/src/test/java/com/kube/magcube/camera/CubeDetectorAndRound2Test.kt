@@ -433,29 +433,80 @@ class CubeDetectorAndRound2Test {
     }
 
     @Test
-    fun testHysteresis3FrameEnterAnd650msExitWithEmaSmoothing() {
+    fun testHysteresis3FrameEnterAnd280msCoastingExitWithAdaptiveEma() {
         val sm = CubeDetectionLockStateMachine()
         fun det(conf: Float, box: NormRect) = CubeDetectionResult(box, conf, 1.0f, 0.25f)
         val b0 = NormRect(100f, 100f, 300f, 300f)
         val b1 = NormRect(120f, 100f, 320f, 300f)
 
-        // 连续 3 帧 >= 0.50 进锁定态
+        // 连续 3 帧 >= 0.50 且位置一致(IoU >= 0.50)进锁定态
         assertEquals(DetectionLockState.SEARCHING, sm.update(det(0.55f, b0), b0, 1000L).state)
         assertEquals(DetectionLockState.SEARCHING, sm.update(det(0.56f, b0), b0, 1050L).state)
-        assertEquals(DetectionLockState.LOCKED, sm.update(det(0.58f, b0), b0, 1100L).state)
+        val enterSnap = sm.update(det(0.58f, b0), b0, 1100L)
+        assertEquals(DetectionLockState.LOCKED, enterSnap.state)
+        assertTrue(enterSnap.boxFresh)
+        assertFalse("entering lock requires stationary frames before continueAllowed", enterSnap.continueAllowed)
 
-        // EMA alpha=0.35: 100 + 0.35*20 = 107
-        assertEquals(107.0f, sm.update(det(0.75f, b1), b1, 1150L).smoothedViewBox!!.left, 1e-3f)
+        // 速度自适应 EMA：20px 位移(对角线 282.84px, IoU=0.818 >= 0.65 -> 静止计数 #1) -> alpha 在 [0.35, 0.85] 内且跟手快于纯 0.35
+        val moveSnap = sm.update(det(0.75f, b1), b1, 1150L)
+        assertTrue("adaptive EMA left=${moveSnap.smoothedViewBox!!.left}", moveSnap.smoothedViewBox!!.left in 107.0f..117.0f)
+        assertTrue(moveSnap.boxFresh)
+        assertFalse("1st stationary hit is not enough yet", moveSnap.continueAllowed)
 
-        // conf = 0.28 (>= 0.25) 保持锁定不闪烁
-        assertEquals(DetectionLockState.LOCKED, sm.update(det(0.28f, b1), b1, 1200L).state)
+        // 连续静止第 2 帧后 continueAllowed 变为 true
+        assertTrue(sm.update(det(0.75f, b1), b1, 1200L).continueAllowed)
 
-        // conf < 0.25 持续 600ms (< 650ms) 仍保持锁定
-        assertEquals(DetectionLockState.LOCKED, sm.update(det(0.15f, b1), b1, 1300L).state)
-        assertEquals(DetectionLockState.LOCKED, sm.update(det(0.10f, b1), b1, 1900L).state)
+        // conf = 0.28 (>= 0.25) 保持锁定且新鲜
+        val holdSnap = sm.update(det(0.28f, b1), b1, 1300L)
+        assertEquals(DetectionLockState.LOCKED, holdSnap.state)
+        assertTrue(holdSnap.boxFresh)
 
-        // 到达 650ms -> 退回 SEARCHING
-        assertEquals(DetectionLockState.SEARCHING, sm.update(null, null, 1950L).state)
+        // conf < 0.25 持续 < 280ms -> 进入滑行(coasting)：仍 LOCKED 但 boxFresh=false 且禁止继续
+        val coastSnap = sm.update(det(0.15f, b1), b1, 1450L)
+        assertEquals(DetectionLockState.LOCKED, coastSnap.state)
+        assertTrue(coastSnap.coasting)
+        assertFalse("coasting frame must not be fresh", coastSnap.boxFresh)
+        assertFalse("coasting frame must disable continue", coastSnap.continueAllowed)
+
+        // 距最后有效帧 >= 280ms (1580 - 1300 = 280) -> 退回 SEARCHING
+        val exitSnap = sm.update(null, null, 1580L)
+        assertEquals(DetectionLockState.SEARCHING, exitSnap.state)
+        assertFalse(exitSnap.boxFresh)
+    }
+
+    @Test
+    fun testP0GuardedIoUSnapRelockLowConfFarCoastAndClockBackwardRecovery() {
+        val sm = CubeDetectionLockStateMachine()
+        fun det(conf: Float, box: NormRect) = CubeDetectionResult(box, conf, 1.0f, 0.20f)
+        val boxA = NormRect(40f, 80f, 200f, 240f)
+        val boxB = NormRect(300f, 340f, 460f, 500f) // 与 boxA IoU = 0
+
+        // 连续 3 帧稳定锁定在 A
+        sm.update(det(0.85f, boxA), boxA, 1000L)
+        sm.update(det(0.85f, boxA), boxA, 1060L)
+        assertEquals(DetectionLockState.LOCKED, sm.update(det(0.85f, boxA), boxA, 1120L).state)
+
+        // 1) 远离 A 的低置信候选 (0.30 < 0.50)：不得拖拽 EMA，必须进入 coasting 且 boxFresh=false
+        val lowFar = sm.update(det(0.30f, boxB), boxB, 1180L)
+        assertEquals(DetectionLockState.LOCKED, lowFar.state)
+        assertTrue(lowFar.coasting)
+        assertFalse(lowFar.boxFresh)
+        assertEquals(boxA.left, lowFar.smoothedUprightBox!!.left, 1e-3f)
+
+        // 2) 远离 A 的高置信新目标 (>= 0.50)：瞬时重捕(snap)到 B，不再慢拖多帧
+        val snapB = sm.update(det(0.90f, boxB), boxB, 1240L)
+        assertEquals(DetectionLockState.LOCKED, snapB.state)
+        assertTrue(snapB.boxFresh)
+        assertFalse(snapB.coasting)
+        assertEquals(boxB.left, snapB.smoothedUprightBox!!.left, 1e-3f)
+        assertFalse("snap frame resets stationary streak", snapB.continueAllowed)
+
+        // 3) 冷却期后遭遇时间回拨（例如 -60s）：状态机主动清冷却并在 3 帧内恢复锁定
+        sm.resetToSearching(nowMs = 100_000L, cooldownMs = 800L)
+        val jumped = 40_000L
+        assertEquals(DetectionLockState.SEARCHING, sm.update(det(0.90f, boxB), boxB, jumped).state)
+        assertEquals(DetectionLockState.SEARCHING, sm.update(det(0.90f, boxB), boxB, jumped + 60L).state)
+        assertEquals(DetectionLockState.LOCKED, sm.update(det(0.90f, boxB), boxB, jumped + 120L).state)
     }
 
     @Test

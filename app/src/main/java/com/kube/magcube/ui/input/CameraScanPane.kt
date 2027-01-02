@@ -3,6 +3,8 @@ package com.kube.magcube.ui.input
 import android.Manifest
 import android.content.pm.PackageManager
 import android.hardware.camera2.CaptureRequest
+import android.os.SystemClock
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -98,6 +100,7 @@ import com.kube.magcube.render.FinishMode
 import com.kube.magcube.ui.components.KiriChamferKey
 import com.kube.magcube.ui.theme.KiriColors
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -194,7 +197,7 @@ fun CameraScanPane(
             c.cameraControl.setExposureCompensationIndex(target)
             currentEvIndexRef.set(target)
             minEvIndexRef.set(floor)
-            lastEvAdjustMsRef.set(System.currentTimeMillis())
+            lastEvAdjustMsRef.set(SystemClock.elapsedRealtime())
             cleanEvFramesRef.set(0)
             evStabilizedRef.set(false)
             hasSteppedDownRef.set(false)
@@ -219,6 +222,12 @@ fun CameraScanPane(
     var liveSmoothedColors by remember { mutableStateOf<List<StickerColor?>?>(null) }
     var hasOverexposed by remember { mutableStateOf(false) }
     var detectorError by remember { mutableStateOf<String?>(null) }
+    var isBoxFresh by remember { mutableStateOf(false) }
+    var isCoasting by remember { mutableStateOf(false) }
+    var isContinueAllowed by remember { mutableStateOf(false) }
+    var detectorReloadNonce by remember { mutableIntStateOf(0) }
+    var cameraRestartNonce by remember { mutableIntStateOf(0) }
+    var resumeNonce by remember { mutableIntStateOf(0) }
 
     var editingCellIdx by remember(activeFace, puzzleId, sessionResetNonce) { mutableStateOf<Int?>(null) }
     val faceManualOverrides = remember(activeFace, puzzleId, sessionResetNonce) {
@@ -234,8 +243,9 @@ fun CameraScanPane(
             enterConfThreshold = 0.50f,
             exitConfThreshold = 0.25f,
             requiredConsecutiveHits = 3,
-            exitHoldMs = 650L,
-            emaAlpha = 0.35f
+            exitHoldMs = 280L,
+            emaAlpha = 0.35f,
+            emaAlphaMax = 0.85f
         )
     }
     val modeFilter = remember { RollingModeColorFilter(windowSize = 4) }
@@ -249,27 +259,51 @@ fun CameraScanPane(
         pressedScan.set(null)
     }
     val lastAnalyzeMs = remember { AtomicLong(0L) }
+    val lastFrameArrivalMs = remember { AtomicLong(0L) }
+    val consecutiveAnalyzeErrors = remember { AtomicInteger(0) }
+    val autoRecoveryAttempts = remember { AtomicInteger(0) }
+    val autoRebindAttempts = remember { AtomicInteger(0) }
     val pausedFlag = remember { AtomicBoolean(false) }
     val stateLockObj = remember { Any() }
 
     val detectorRef = remember { AtomicReference<CubeDetector?>(null) }
     val analysisExecutor = remember {
         Executors.newSingleThreadExecutor { r ->
-            Thread(r, "KubeTfliteAnalyzer").apply { isDaemon = true }
+            Thread(r, "KubeTfliteAnalyzer").apply {
+                isDaemon = true
+                setUncaughtExceptionHandler { _, throwable ->
+                    Log.e("KubeP0Scan", "Uncaught analyzer thread error", throwable)
+                }
+            }
         }
     }
 
-    DisposableEffect(context) {
+    DisposableEffect(context, detectorReloadNonce) {
         try {
-            detectorRef.set(CubeDetector(context))
+            val newDetector = CubeDetector(context)
+            detectorRef.getAndSet(newDetector)?.close()
             detectorError = null
+            consecutiveAnalyzeErrors.set(0)
         } catch (t: Throwable) {
+            Log.e("KubeP0Scan", "Detector init failed", t)
             detectorError = "端侧检测模型加载失败：${t.message ?: "未知错误"}"
         }
         onDispose {
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
             pausedFlag.set(true)
             restoreDefaultExposure(cameraRef)
-            analysisExecutor.shutdownNow()
+            analysisExecutor.shutdown()
+            try {
+                if (!analysisExecutor.awaitTermination(300L, TimeUnit.MILLISECONDS)) {
+                    analysisExecutor.shutdownNow()
+                }
+            } catch (_: InterruptedException) {
+                analysisExecutor.shutdownNow()
+            }
             detectorRef.getAndSet(null)?.close()
         }
     }
@@ -280,16 +314,22 @@ fun CameraScanPane(
                 Lifecycle.Event.ON_PAUSE -> {
                     pausedFlag.set(true)
                     synchronized(stateLockObj) {
-                        stateMachine.resetToSearching()
+                        stateMachine.resetToSearching(SystemClock.elapsedRealtime())
                         modeFilter.reset()
                     }
                     lockState = DetectionLockState.SEARCHING
                     smoothedViewBox = null
                     liveSmoothedColors = null
+                    isBoxFresh = false
+                    isCoasting = false
+                    isContinueAllowed = false
                     invalidateCapture()
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     pausedFlag.set(false)
+                    lastFrameArrivalMs.set(SystemClock.elapsedRealtime())
+                    autoRebindAttempts.set(0)
+                    resumeNonce++
                 }
                 else -> {}
             }
@@ -302,19 +342,45 @@ fun CameraScanPane(
 
     LaunchedEffect(sessionResetNonce) {
         synchronized(stateLockObj) {
-            stateMachine.resetToSearching(System.currentTimeMillis(), cooldownMs = 220L)
+            stateMachine.resetToSearching(SystemClock.elapsedRealtime(), cooldownMs = 220L)
             modeFilter.reset()
         }
         invalidateCapture()
         lockState = DetectionLockState.SEARCHING
         smoothedViewBox = null
         liveSmoothedColors = null
+        isBoxFresh = false
+        isCoasting = false
+        isContinueAllowed = false
         hasOverexposed = false
         editingCellIdx = null
         lastFlipTransition = null
         flipTransitionNonce = 0
         focusNonce++
+        lastFrameArrivalMs.set(SystemClock.elapsedRealtime())
+        autoRebindAttempts.set(0)
         applyInitialNegativeExposure(cameraRef)
+    }
+
+    // 帧到达心跳看门狗：若前台运行超过 3.5s 无任何分析帧到达，自动软重绑相机（最多 2 次）
+    LaunchedEffect(lifecycleOwner, sessionResetNonce, cameraRestartNonce, resumeNonce) {
+        lastFrameArrivalMs.set(SystemClock.elapsedRealtime())
+        while (true) {
+            delay(1500L)
+            if (pausedFlag.get() || detectorError != null) continue
+            val lastMs = lastFrameArrivalMs.get()
+            if (lastMs > 0L && SystemClock.elapsedRealtime() - lastMs >= 3500L) {
+                if (autoRebindAttempts.incrementAndGet() <= 2) {
+                    Log.w("KubeP0Scan", "No analysis frame for >=3.5s, triggering soft camera rebind")
+                    lastFrameArrivalMs.set(SystemClock.elapsedRealtime())
+                    cameraRestartNonce++
+                    break
+                } else {
+                    detectorError = "相机分析帧中断，点此重试恢复"
+                    break
+                }
+            }
+        }
     }
 
     val liveLearnedPalette = remember(puzzleId, colorConfig.calibratedLabs, draft.scannedFaces, draft.rawSamples, draft.faces) {
@@ -342,7 +408,7 @@ fun CameraScanPane(
         invalidateCapture()
     }
 
-    LaunchedEffect(draft.wbLocked, cameraRef) {
+    LaunchedEffect(draft.wbLocked, cameraRef, resumeNonce) {
         val cam = cameraRef ?: return@LaunchedEffect
         try {
             val c2 = Camera2CameraControl.from(cam.cameraControl)
@@ -352,6 +418,12 @@ fun CameraScanPane(
                 .build()
             c2.setCaptureRequestOptions(opts)
         } catch (_: Throwable) {
+        }
+    }
+
+    LaunchedEffect(resumeNonce) {
+        if (resumeNonce > 0 && cameraRef != null && !draft.wbLocked) {
+            applyInitialNegativeExposure(cameraRef)
         }
     }
 
@@ -367,7 +439,7 @@ fun CameraScanPane(
     }
 
     val isLocked = lockState == DetectionLockState.LOCKED
-    val canContinue = isLocked && visibleScan?.face == activeFace && !draft.isAuditing
+    val canContinue = isLocked && isBoxFresh && isContinueAllowed && visibleScan?.face == activeFace && !draft.isAuditing
     val displayedFrame by rememberUpdatedState(visibleScan)
     val allowPress by rememberUpdatedState(canContinue)
     val freezeOnPress = Modifier.pointerInput(activeFace, sessionResetNonce) {
@@ -409,12 +481,15 @@ fun CameraScanPane(
             val cooldown = (flipDurMs + 180f).toLong()
 
             synchronized(stateLockObj) {
-                stateMachine.resetToSearching(System.currentTimeMillis(), cooldownMs = cooldown)
+                stateMachine.resetToSearching(SystemClock.elapsedRealtime(), cooldownMs = cooldown)
                 modeFilter.reset()
             }
             lockState = DetectionLockState.SEARCHING
             smoothedViewBox = null
             liveSmoothedColors = null
+            isBoxFresh = false
+            isCoasting = false
+            isContinueAllowed = false
             invalidateCapture()
             editingCellIdx = null
             faceManualOverrides.clear()
@@ -438,13 +513,15 @@ fun CameraScanPane(
             CameraXCompatPreview(
                 lifecycleOwner = lifecycleOwner,
                 executor = analysisExecutor,
-                sessionKey = sessionResetNonce,
+                sessionKey = sessionResetNonce * 1000 + cameraRestartNonce,
                 onCameraBound = { cam ->
                     cameraRef = cam
+                    lastFrameArrivalMs.set(SystemClock.elapsedRealtime())
                     applyInitialNegativeExposure(cam)
                 },
                 onAnalyzeFrame = { imageProxy ->
-                    val now = System.currentTimeMillis()
+                    val now = SystemClock.elapsedRealtime()
+                    lastFrameArrivalMs.set(now)
                     if (pausedFlag.get() || pressedScan.get() != null || now - lastAnalyzeMs.get() < 45L) {
                         imageProxy.close()
                         return@CameraXCompatPreview
@@ -483,7 +560,8 @@ fun CameraScanPane(
                         synchronized(stateLockObj) {
                             snap = stateMachine.update(rawDet, viewBox, now)
                             val upBox = snap.smoothedUprightBox
-                            if (snap.state == DetectionLockState.LOCKED && upBox != null) {
+                            // 仅在「锁定且框新鲜」时采色与推进众数滤波；滑行/过期帧严禁采色污染 3D 与继续快照
+                            if (snap.state == DetectionLockState.LOCKED && snap.boxFresh && upBox != null) {
                                 val bases = ViewToImageMapper.buildCellBasesFromUprightBox(
                                     puzzleId = pid,
                                     face = face,
@@ -590,22 +668,43 @@ fun CameraScanPane(
                                 val smoothedCols = modeFilter.pushFrame(rawClassified)
                                 filteredColors = smoothedCols
                                 capturedSamples = stdSamples.toList()
-                            } else {
+                            } else if (snap.state == DetectionLockState.SEARCHING) {
                                 modeFilter.reset()
                             }
                         }
+
+                        consecutiveAnalyzeErrors.set(0)
 
                         ContextCompat.getMainExecutor(context).execute {
                             if (generation != captureGeneration.get() || pausedFlag.get() ||
                                 pressedScan.get() != null || face != latestActiveFace) return@execute
                             val samples = capturedSamples
                             val colors = filteredColors
-                            visibleScan = if (samples != null && colors != null)
+                            visibleScan = if (snap.boxFresh && samples != null && colors != null)
                                 VisibleScanFrame(face, generation, samples, colors.toList()) else null
                             lockState = snap.state
+                            isBoxFresh = snap.boxFresh
+                            isCoasting = snap.coasting
+                            isContinueAllowed = snap.continueAllowed
                             smoothedViewBox = snap.smoothedViewBox
-                            liveSmoothedColors = filteredColors
+                            if (snap.state == DetectionLockState.SEARCHING) {
+                                liveSmoothedColors = null
+                            } else if (snap.boxFresh) {
+                                liveSmoothedColors = filteredColors
+                            }
                             hasOverexposed = overExp
+                        }
+                    } catch (t: Throwable) {
+                        Log.w("KubeP0Scan", "Analyze frame failed", t)
+                        if (consecutiveAnalyzeErrors.incrementAndGet() >= 5) {
+                            consecutiveAnalyzeErrors.set(0)
+                            ContextCompat.getMainExecutor(context).execute {
+                                if (autoRecoveryAttempts.incrementAndGet() <= 2) {
+                                    detectorReloadNonce++
+                                } else {
+                                    detectorError = "扫描引擎异常（${t.javaClass.simpleName}），点此重试恢复"
+                                }
+                            }
                         }
                     } finally {
                         imageProxy.close()
@@ -621,6 +720,7 @@ fun CameraScanPane(
                 camCols = camCols,
                 isLocked = isLocked,
                 lockedViewBox = smoothedViewBox,
+                isCoasting = isCoasting,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -721,21 +821,46 @@ fun CameraScanPane(
 
             // 取景区下方状态提示
             val hintText = when {
-                detectorError != null -> detectorError!!
+                detectorError != null -> "${detectorError!!} · 点击重试"
+                isLocked && isCoasting -> "目标短暂丢失，请稳住魔方"
+                isLocked && !isContinueAllowed -> "正在稳帧对准，请稍稳住魔方"
                 hasOverexposed && isLocked -> "局部反光略强，红橙微偏无需死磕，扫完 6 面自动纠偏"
                 isLocked -> "已锁定魔方 · 红橙微偏无需死磕，扫完 6 面自动纠偏"
                 else -> ScanRouteGuide.stepPrompt(activeFace, draft.scannedFaces.size)
             }
             val bannerBg = when {
+                detectorError != null -> KiriColors.Crimson.copy(alpha = 0.86f)
                 else -> KiriColors.Ink.copy(alpha = 0.72f)
             }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(bannerBg)
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
-            ) {
+            val bannerModifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(bannerBg)
+                .let { baseMod ->
+                    if (detectorError != null) {
+                        baseMod.clickable(role = Role.Button) {
+                            autoRecoveryAttempts.set(0)
+                            autoRebindAttempts.set(0)
+                            consecutiveAnalyzeErrors.set(0)
+                            detectorError = null
+                            synchronized(stateLockObj) {
+                                stateMachine.resetToSearching(SystemClock.elapsedRealtime())
+                                modeFilter.reset()
+                            }
+                            lockState = DetectionLockState.SEARCHING
+                            isBoxFresh = false
+                            isCoasting = false
+                            isContinueAllowed = false
+                            smoothedViewBox = null
+                            liveSmoothedColors = null
+                            invalidateCapture()
+                            detectorReloadNonce++
+                            cameraRestartNonce++
+                        }
+                    } else baseMod
+                }
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+            Box(modifier = bannerModifier) {
                 Text(
                     text = hintText,
                     fontSize = 11.sp,
@@ -1024,6 +1149,7 @@ private fun PureViewfinderOverlay(
     camCols: Int,
     isLocked: Boolean,
     lockedViewBox: NormRect?,
+    isCoasting: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current.density.coerceAtLeast(1f)
@@ -1054,6 +1180,7 @@ private fun PureViewfinderOverlay(
         drawRect(maskCol, Offset(activeRect.right, activeRect.top), Size((w - activeRect.right).coerceAtLeast(0f), activeRect.height))
 
         val lineColor = when {
+            isLocked && isCoasting -> LockedOrangeColor.copy(alpha = 0.45f)
             isLocked -> LockedOrangeColor
             else -> IdleCyanColor
         }

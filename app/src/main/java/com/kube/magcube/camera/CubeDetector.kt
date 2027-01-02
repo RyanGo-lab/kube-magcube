@@ -8,6 +8,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -26,6 +27,14 @@ data class NormRect(
     val centerX: Float get() = (left + right) * 0.5f
     val centerY: Float get() = (top + bottom) * 0.5f
     val area: Float get() = width * height
+
+    fun iouWith(other: NormRect): Float {
+        val ix = max(0f, min(right, other.right) - max(left, other.left))
+        val iy = max(0f, min(bottom, other.bottom) - max(top, other.top))
+        val inter = ix * iy
+        val uni = area + other.area - inter
+        return if (uni <= 1e-6f) 0f else inter / uni
+    }
 
     /**
      * 按目标宽高比（cols/rows）以检测框中心居中裁切：
@@ -211,7 +220,12 @@ data class DetectionLockSnapshot(
     val smoothedViewBox: NormRect?,
     val smoothedUprightBox: NormRect?,
     val confidence: Float,
-    val hitStreak: Int
+    val hitStreak: Int,
+    /** true = 本帧坐标来自「新鲜且一致」的检测；false = 滑行(coasting)/陈旧，禁止据此采色与「继续」。 */
+    val boxFresh: Boolean = state == DetectionLockState.LOCKED,
+    /** 是否允许「继续/确认」：新鲜且最近连续帧基本静止，拦截运动模糊与框拖尾。 */
+    val continueAllowed: Boolean = state == DetectionLockState.LOCKED,
+    val coasting: Boolean = false
 )
 
 /**
@@ -338,19 +352,35 @@ object CubeDetectorMath {
 }
 
 /**
- * 迟滞双阈值 + 连续 3 帧确认 + 650ms 失锁防抖 + EMA (alpha=0.35) 坐标平滑状态机。
+ * 守卫式迟滞锁定状态机（P0 稳定性增强版，纯 JVM 可单测）：
+ * 1. 单调时钟与回拨保护（时间回拨立即清空冷却与陈旧状态，防止死锁在 SEARCHING）；
+ * 2. 锁定态 IoU 门控：远离当前框(IoU < reacquireIou)时，高置信(>= enterConfThreshold)瞬时重捕(snap)，
+ *    低置信视作丢失进入滑行，不再用 EMA 跨空白慢拖；
+ * 3. 速度自适应 EMA 平滑（α ∈ [emaAlpha, emaAlphaMax]），静止稳抖、移动跟手；
+ * 4. 丢失进入滑行态（coasting，上限 exitHoldMs=280ms）：boxFresh=false，禁止采色与「继续」；
+ * 5. 入锁需连续 requiredConsecutiveHits 帧且相邻帧 IoU >= consistentIou；
+ * 6. continueAllowed 需 boxFresh 且最近连续 minStableHits 帧检测两两 IoU >= stableIou。
  */
 class CubeDetectionLockStateMachine(
     val enterConfThreshold: Float = 0.50f,
     val exitConfThreshold: Float = 0.25f,
     val requiredConsecutiveHits: Int = 3,
-    val exitHoldMs: Long = 650L,
-    val emaAlpha: Float = 0.35f
+    val exitHoldMs: Long = 280L,
+    val emaAlpha: Float = 0.35f,
+    val emaAlphaMax: Float = 0.85f,
+    val reacquireIou: Float = 0.30f,
+    val consistentIou: Float = 0.50f,
+    val stableIou: Float = 0.65f,
+    val minStableHits: Int = 2,
+    val continueMaxAgeMs: Long = 220L
 ) {
     private var lockState: DetectionLockState = DetectionLockState.SEARCHING
     private var consecutiveHits: Int = 0
-    private var lowConfSinceMs: Long = -1L
+    private var stableStreak: Int = 0
+    private var lastRawUpright: NormRect? = null
+    private var lastValidMs: Long = -1L
     private var cooldownUntilMs: Long = 0L
+    private var lastNowMs: Long = Long.MIN_VALUE
 
     private var smoothedUpright: NormRect? = null
     private var smoothedView: NormRect? = null
@@ -364,10 +394,15 @@ class CubeDetectionLockStateMachine(
     fun resetToSearching(nowMs: Long = 0L, cooldownMs: Long = 0L) {
         lockState = DetectionLockState.SEARCHING
         consecutiveHits = 0
-        lowConfSinceMs = -1L
+        stableStreak = 0
+        lastRawUpright = null
+        lastValidMs = -1L
         smoothedUpright = null
         smoothedView = null
         cooldownUntilMs = if (cooldownMs > 0L) nowMs + cooldownMs else 0L
+        if (nowMs > 0L && (lastNowMs == Long.MIN_VALUE || nowMs > lastNowMs)) {
+            lastNowMs = nowMs
+        }
     }
 
     fun update(
@@ -375,11 +410,21 @@ class CubeDetectionLockStateMachine(
         viewBox: NormRect?,
         nowMs: Long
     ): DetectionLockSnapshot {
+        // 1. 时钟回拨保护（兼容极端情况下非单调时间戳，避免冷却期永久卡死）
+        if (lastNowMs != Long.MIN_VALUE && nowMs < lastNowMs) {
+            resetToSearching(nowMs, 0L)
+            lastNowMs = nowMs
+        } else {
+            lastNowMs = nowMs
+        }
+
         // 翻面冷却窗口内强制保持青色待机态
         if (nowMs < cooldownUntilMs) {
             lockState = DetectionLockState.SEARCHING
             consecutiveHits = 0
-            lowConfSinceMs = -1L
+            stableStreak = 0
+            lastRawUpright = null
+            lastValidMs = -1L
             smoothedUpright = null
             smoothedView = null
             return DetectionLockSnapshot(
@@ -387,79 +432,113 @@ class CubeDetectionLockStateMachine(
                 smoothedViewBox = null,
                 smoothedUprightBox = null,
                 confidence = 0f,
-                hitStreak = 0
+                hitStreak = 0,
+                boxFresh = false,
+                continueAllowed = false,
+                coasting = false
             )
         }
 
         val conf = detection?.confidence ?: 0f
+        val valid = detection != null && viewBox != null && conf >= exitConfThreshold
+        var coasting = false
 
         when (lockState) {
             DetectionLockState.SEARCHING -> {
-                if (detection != null && conf >= enterConfThreshold && viewBox != null) {
-                    consecutiveHits++
-                    updateEma(detection.uprightBox, viewBox)
+                if (detection != null && viewBox != null && conf >= enterConfThreshold) {
+                    val prev = lastRawUpright
+                    consecutiveHits = if (prev == null || prev.iouWith(detection.uprightBox) >= consistentIou) {
+                        consecutiveHits + 1
+                    } else {
+                        1
+                    }
+                    lastRawUpright = detection.uprightBox
+                    smoothedUpright = detection.uprightBox
+                    smoothedView = viewBox
                     if (consecutiveHits >= requiredConsecutiveHits) {
                         lockState = DetectionLockState.LOCKED
-                        lowConfSinceMs = -1L
+                        lastValidMs = nowMs
+                        stableStreak = 0
                     }
                 } else {
                     consecutiveHits = 0
+                    stableStreak = 0
+                    lastRawUpright = null
                     smoothedUpright = null
                     smoothedView = null
                 }
             }
 
             DetectionLockState.LOCKED -> {
-                if (detection != null && conf >= exitConfThreshold && viewBox != null) {
-                    // 维持锁定，清除失锁计时，平滑跟手更新吸框坐标
-                    lowConfSinceMs = -1L
-                    updateEma(detection.uprightBox, viewBox)
+                if (valid) {
+                    val det = detection!!
+                    val cur = smoothedUpright!!
+                    val ov = det.uprightBox.iouWith(cur)
+                    if (ov >= reacquireIou) {
+                        val diag = hypot(cur.width.toDouble(), cur.height.toDouble()).toFloat().coerceAtLeast(1f)
+                        val disp = hypot(
+                            (det.uprightBox.centerX - cur.centerX).toDouble(),
+                            (det.uprightBox.centerY - cur.centerY).toDouble()
+                        ).toFloat() / diag
+                        val alpha = (emaAlpha + (emaAlphaMax - emaAlpha) * min(1f, disp * 4f))
+                            .coerceIn(emaAlpha, max(emaAlpha, emaAlphaMax))
+                        smoothedUpright = lerpRect(cur, det.uprightBox, alpha)
+                        smoothedView = lerpRect(smoothedView!!, viewBox!!, alpha)
+                        lastValidMs = nowMs
+                    } else if (conf >= enterConfThreshold) {
+                        // 远离旧框且高置信：瞬时重捕获，避免跨空白区域 EMA 慢拖
+                        smoothedUpright = det.uprightBox
+                        smoothedView = viewBox
+                        lastValidMs = nowMs
+                        stableStreak = 0
+                    } else {
+                        // 远离旧框且低置信：按丢失滑行处理，不参与平滑
+                        coasting = true
+                    }
+
+                    if (!coasting) {
+                        val prevRaw = lastRawUpright
+                        stableStreak = if (prevRaw != null && prevRaw.iouWith(det.uprightBox) >= stableIou) {
+                            stableStreak + 1
+                        } else {
+                            0
+                        }
+                        lastRawUpright = det.uprightBox
+                    }
                 } else {
-                    // 低于 0.35 迟滞退出阈值，持续 >= 300ms 才退出锁定态
-                    if (lowConfSinceMs < 0L) {
-                        lowConfSinceMs = nowMs
-                    } else if (nowMs - lowConfSinceMs >= exitHoldMs) {
-                        lockState = DetectionLockState.SEARCHING
-                        consecutiveHits = 0
-                        lowConfSinceMs = -1L
-                        smoothedUpright = null
-                        smoothedView = null
+                    coasting = true
+                }
+
+                if (coasting) {
+                    stableStreak = 0
+                    if (lastValidMs >= 0L && nowMs - lastValidMs >= exitHoldMs) {
+                        resetToSearching(nowMs, 0L)
                     }
                 }
             }
         }
 
+        val locked = lockState == DetectionLockState.LOCKED
+        val age = if (lastValidMs >= 0L) nowMs - lastValidMs else Long.MAX_VALUE
+        val fresh = locked && !coasting && age <= continueMaxAgeMs
         return DetectionLockSnapshot(
             state = lockState,
-            smoothedViewBox = if (lockState == DetectionLockState.LOCKED) smoothedView else null,
-            smoothedUprightBox = if (lockState == DetectionLockState.LOCKED) smoothedUpright else null,
+            smoothedViewBox = if (locked) smoothedView else null,
+            smoothedUprightBox = if (locked) smoothedUpright else null,
             confidence = conf,
-            hitStreak = consecutiveHits
+            hitStreak = consecutiveHits,
+            boxFresh = fresh,
+            continueAllowed = fresh && stableStreak >= minStableHits,
+            coasting = locked && coasting
         )
     }
 
-    private fun updateEma(rawUpright: NormRect, rawView: NormRect) {
-        val prevUp = smoothedUpright
-        val prevVw = smoothedView
-        if (prevUp == null || prevVw == null) {
-            smoothedUpright = rawUpright
-            smoothedView = rawView
-        } else {
-            val a = emaAlpha
-            smoothedUpright = NormRect(
-                left = prevUp.left + a * (rawUpright.left - prevUp.left),
-                top = prevUp.top + a * (rawUpright.top - prevUp.top),
-                right = prevUp.right + a * (rawUpright.right - prevUp.right),
-                bottom = prevUp.bottom + a * (rawUpright.bottom - prevUp.bottom)
-            )
-            smoothedView = NormRect(
-                left = prevVw.left + a * (rawView.left - prevVw.left),
-                top = prevVw.top + a * (rawView.top - prevVw.top),
-                right = prevVw.right + a * (rawView.right - prevVw.right),
-                bottom = prevVw.bottom + a * (rawView.bottom - prevVw.bottom)
-            )
-        }
-    }
+    private fun lerpRect(a: NormRect, b: NormRect, t: Float): NormRect = NormRect(
+        left = a.left + t * (b.left - a.left),
+        top = a.top + t * (b.top - a.top),
+        right = a.right + t * (b.right - a.right),
+        bottom = a.bottom + t * (b.bottom - a.bottom)
+    )
 }
 
 /**

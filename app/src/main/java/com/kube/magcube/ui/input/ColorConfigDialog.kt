@@ -404,7 +404,7 @@ private fun CameraEyedropperCalibrationPane(
                 executor = executor,
                 onCameraBound = {},
                 onAnalyzeFrame = { proxy ->
-                    val now = System.currentTimeMillis()
+                    val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastAnalyzeMs.get() < 80L) {
                         proxy.close()
                         return@CameraXCompatPreview

@@ -21,6 +21,16 @@ android {
         }
     }
 
+    val p0TestKeystore = file("p0test.keystore")
+    signingConfigs {
+        create("p0test") {
+            storeFile = p0TestKeystore
+            storePassword = System.getenv("KUBE_P0TEST_STORE_PASSWORD") ?: "p0test_preview_only"
+            keyAlias = System.getenv("KUBE_P0TEST_KEY_ALIAS") ?: "p0test"
+            keyPassword = System.getenv("KUBE_P0TEST_KEY_PASSWORD") ?: "p0test_preview_only"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -33,6 +43,17 @@ android {
         }
         debug {
             isMinifyEnabled = false
+        }
+        create("p0test") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".p0test"
+            versionNameSuffix = "-p0test"
+            matchingFallbacks += listOf("release", "debug")
+            signingConfig = if (p0TestKeystore.exists()) {
+                signingConfigs.getByName("p0test")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
