@@ -1,0 +1,9 @@
+# 私有素材保护：附件指南、实拍视频/抽帧图像严禁入库
+private/
+*.mp4
+*.mov
+*.jpg
+*.jpeg
+*.png
+ALGORITHM_PORTING_GUIDE*
+SVID_*

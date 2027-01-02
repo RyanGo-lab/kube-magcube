@@ -1,0 +1,201 @@
+[
+ {
+  "t": 10.2,
+  "pane_wh": [
+   341,
+   300
+  ],
+  "box": [
+   56,
+   86,
+   172,
+   202
+  ],
+  "face_px": [
+   27,
+   117,
+   91,
+   195
+  ],
+  "box_wh": [
+   116,
+   116
+  ],
+  "face_wh": [
+   64,
+   78
+  ],
+  "center_offset_px": [
+   55.0,
+   -12.0
+  ],
+  "center_offset_in_cell_w": [
+   1.42,
+   -0.31
+  ],
+  "iou_box_vs_visible_face": 0.174,
+  "face_pixel_fraction_inside_box": 0.162
+ },
+ {
+  "t": 10.6,
+  "pane_wh": [
+   341,
+   300
+  ],
+  "box": [
+   42,
+   96,
+   148,
+   202
+  ],
+  "face_px": [
+   5,
+   160,
+   56,
+   242
+  ],
+  "box_wh": [
+   106,
+   106
+  ],
+  "face_wh": [
+   51,
+   82
+  ],
+  "center_offset_px": [
+   64.5,
+   -52.0
+  ],
+  "center_offset_in_cell_w": [
+   1.83,
+   -1.47
+  ],
+  "iou_box_vs_visible_face": 0.04,
+  "face_pixel_fraction_inside_box": 0.038
+ },
+ {
+  "t": 12.0,
+  "pane_wh": [
+   342,
+   300
+  ],
+  "box": [
+   16,
+   94,
+   101,
+   179
+  ],
+  "face_px": [
+   8,
+   97,
+   97,
+   175
+  ],
+  "box_wh": [
+   85,
+   85
+  ],
+  "face_wh": [
+   89,
+   78
+  ],
+  "center_offset_px": [
+   6.0,
+   0.5
+  ],
+  "center_offset_in_cell_w": [
+   0.21,
+   0.02
+  ],
+  "iou_box_vs_visible_face": 0.805,
+  "face_pixel_fraction_inside_box": 0.705
+ },
+ {
+  "t": 14.6,
+  "pane_wh": [
+   341,
+   300
+  ],
+  "box": [
+   17,
+   42,
+   100,
+   118
+  ],
+  "face_px": [
+   24,
+   42,
+   97,
+   88
+  ],
+  "box_wh": [
+   83,
+   76
+  ],
+  "face_wh": [
+   73,
+   46
+  ],
+  "center_offset_px": [
+   -2.0,
+   15.0
+  ],
+  "center_offset_in_cell_w": [
+   -0.07,
+   0.59
+  ],
+  "iou_box_vs_visible_face": 0.532,
+  "face_pixel_fraction_inside_box": 0.381
+ },
+ {
+  "t": 19.2,
+  "pane_wh": [
+   341,
+   300
+  ],
+  "box": [
+   94,
+   46,
+   187,
+   107
+  ],
+  "face_px": null
+ },
+ {
+  "t": 20.0,
+  "pane_wh": [
+   342,
+   300
+  ],
+  "box": [
+   69,
+   42,
+   160,
+   109
+  ],
+  "face_px": [
+   76,
+   46,
+   140,
+   82
+  ],
+  "box_wh": [
+   91,
+   67
+  ],
+  "face_wh": [
+   64,
+   36
+  ],
+  "center_offset_px": [
+   6.5,
+   11.5
+  ],
+  "center_offset_in_cell_w": [
+   0.21,
+   0.51
+  ],
+  "iou_box_vs_visible_face": 0.378,
+  "face_pixel_fraction_inside_box": 0.008
+ }
+]
