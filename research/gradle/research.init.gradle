@@ -1,0 +1,9 @@
+// 研究专用 Gradle init 脚本：不改动任何正式构建文件，仅把 research/src/test/kotlin 追加为 :app 的额外单测源码根。
+// 运行：  ./gradlew -I research/gradle/research.init.gradle :app:testDebugUnitTest --tests 'research.*' -i
+allprojects { p ->
+    p.afterEvaluate {
+        if (p.plugins.hasPlugin('com.android.application')) {
+            p.android.sourceSets.test.java.srcDir("${p.rootDir}/research/src/test/kotlin")
+        }
+    }
+}

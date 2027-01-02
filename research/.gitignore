@@ -7,3 +7,4 @@ private/
 *.png
 ALGORITHM_PORTING_GUIDE*
 SVID_*
+*.log

@@ -1,0 +1,11 @@
+case,box,wrong_cells(idx row-major 0..8),predicted
+green/ideal,"150,220,300,370","","GGGGGGGGG"
+green/lag_dx=+0.15cell,"158,220,308,370","","GGGGGGGGG"
+green/lag_dx=+0.30cell,"165,220,315,370","","GGGGGGGGG"
+green/lag_dx=+0.50cell(12%内缩保护内),"175,220,325,370","","GGGGGGGGG"
+green/lag_dx=+0.75cell(越过内缩边界),"188,220,338,370","2 5 8","GGWGGWGGW"
+green/lag_dx=+1.40cell(10.2s实测),"220,220,370,370","2 5 8","GGWGGWGGW"
+yellow/ideal(仅正面),"150,220,300,370","","YYYYYYYYY"
+yellow/tall_silhouette(未压缩+44px被crop保护),"150,220,300,414","","YYYYYYYYY"
+yellow/tilted_foreshortened(14.6s实测比例150x95+55),"150,220,300,370","6 7 8","YYYYYYBWR"
+yellow/lag_dx=+0.28w(19.2s实测),"192,220,342,370","2 5 8","YYWYYWYYW"

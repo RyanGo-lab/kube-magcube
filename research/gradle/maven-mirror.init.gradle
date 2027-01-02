@@ -1,0 +1,17 @@
+// Optional Gradle init script: redirect Maven Central to Google's official Maven Central mirror
+// when repo.maven.apache.org returns HTTP 429 on shared CI/cloud egress IPs.
+// Usage: bash ./gradlew -I research/gradle/maven-mirror.init.gradle :app:testDebugUnitTest
+gradle.settingsEvaluated { settings ->
+    def redirectCentral = { repos ->
+        repos.all { repo ->
+            if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
+                def u = repo.url?.toString() ?: ""
+                if (u.startsWith("https://repo.maven.apache.org/maven2")) {
+                    repo.setUrl("https://maven-central.storage-download.googleapis.com/maven2/")
+                }
+            }
+        }
+    }
+    redirectCentral(settings.pluginManagement.repositories)
+    redirectCentral(settings.dependencyResolutionManagement.repositories)
+}

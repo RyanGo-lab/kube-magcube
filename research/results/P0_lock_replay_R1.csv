@@ -1,0 +1,17 @@
+scenario,machine,fps,ghostFrames,badContinueFrames,meanIouWhileLocked,lockDelayFrames,totalFrames
+exit(快速移出画面),baseline(v1.5.1),12,16,17,0.518,3,65
+exit(快速移出画面),guarded(proto),12,8,3,0.717,3,65
+enter(快速移入画面),baseline(v1.5.1),12,5,5,0.813,2,49
+enter(快速移入画面),guarded(proto),12,3,0,0.891,0,49
+sweep(手持晃动),baseline(v1.5.1),12,52,68,0.361,1,90
+sweep(手持晃动),guarded(proto),12,51,6,0.387,6,90
+relock(换位置 IoU=0),baseline(v1.5.1),12,7,7,0.858,3,60
+relock(换位置 IoU=0),guarded(proto),12,2,2,0.948,3,60
+exit(快速移出画面),baseline(v1.5.1),6,12,13,0.590,3,65
+exit(快速移出画面),guarded(proto),6,8,3,0.717,3,65
+enter(快速移入画面),baseline(v1.5.1),6,5,5,0.813,2,49
+enter(快速移入画面),guarded(proto),6,3,0,0.891,0,49
+sweep(手持晃动),baseline(v1.5.1),6,52,68,0.361,1,90
+sweep(手持晃动),guarded(proto),6,51,6,0.387,6,90
+relock(换位置 IoU=0),baseline(v1.5.1),6,7,7,0.858,3,60
+relock(换位置 IoU=0),guarded(proto),6,2,2,0.948,3,60

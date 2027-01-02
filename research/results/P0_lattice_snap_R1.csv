@@ -1,0 +1,8 @@
+case,start_box,refined_box,score_before,score_after,iou_to_truth_before,iou_to_truth_after
+shift_dx=+0.30cell,165/220/315/370,155/224/305/366,0.400,1.000,0.82,0.89
+shift_dx=+0.75cell,188/220/338/370,153/224/303/366,0.386,1.000,0.60,0.92
+shift_dx=+1.40cell,220/220/370/370,155/224/305/366,0.231,1.000,0.36,0.89
+silhouette(+44px),150/220/300/414,154/214/296/369,0.682,1.000,0.77,0.90
+silhouette+dx=0.3,165/220/315/414,155/214/305/369,0.093,1.000,0.65,0.89
+wall_only(ideal-position box),,,0.000,,,
+real-face ideal box score,,,1.000,,,
