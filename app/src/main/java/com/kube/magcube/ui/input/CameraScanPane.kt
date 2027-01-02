@@ -1,6 +1,9 @@
 package com.kube.magcube.ui.input
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CaptureRequest
 import android.os.SystemClock
@@ -15,6 +18,9 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -23,9 +29,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -79,6 +87,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.kube.magcube.BuildConfig
 import com.kube.magcube.camera.CellKey
 import com.kube.magcube.camera.CellPixelSampler
 import com.kube.magcube.camera.CellSampleResult
@@ -91,7 +100,9 @@ import com.kube.magcube.camera.LabColor
 import com.kube.magcube.camera.LabColorResolver
 import com.kube.magcube.camera.NormRect
 import com.kube.magcube.camera.RollingModeColorFilter
+import com.kube.magcube.camera.ScanFrameMetric
 import com.kube.magcube.camera.ScanRouteGuide
+import com.kube.magcube.camera.ScanTelemetryRingBuffer
 import com.kube.magcube.camera.ViewToImageMapper
 import com.kube.magcube.core.model.Face
 import com.kube.magcube.core.model.PuzzleId
@@ -122,6 +133,7 @@ private val LockedOrangeColor = Color(0xFFFF7A00)
  * - 3D 翻面动画时长与全局「新手模式 / 镜头速度」100% 同步
  */
 @OptIn(ExperimentalCamera2Interop::class)
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CameraScanPane(
     draft: InputDraftState,
@@ -265,6 +277,18 @@ fun CameraScanPane(
     val autoRebindAttempts = remember { AtomicInteger(0) }
     val pausedFlag = remember { AtomicBoolean(false) }
     val stateLockObj = remember { Any() }
+    val telemetryEnabled = BuildConfig.BUILD_TYPE != "release"
+    val telemetryRing = remember { ScanTelemetryRingBuffer(capacity = 120) }
+    val telemetrySeq = remember { AtomicLong(0L) }
+    val prevRawBoxRef = remember { AtomicReference<NormRect?>(null) }
+    var diagToastText by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(diagToastText) {
+        if (diagToastText != null) {
+            delay(2200L)
+            diagToastText = null
+        }
+    }
 
     val detectorRef = remember { AtomicReference<CubeDetector?>(null) }
     val analysisExecutor = remember {
@@ -370,6 +394,9 @@ fun CameraScanPane(
             if (pausedFlag.get() || detectorError != null) continue
             val lastMs = lastFrameArrivalMs.get()
             if (lastMs > 0L && SystemClock.elapsedRealtime() - lastMs >= 3500L) {
+                if (telemetryEnabled) {
+                    Log.i("KubeP0Diag", telemetryRing.exportCompactJson(30, "watchdog_no_frame"))
+                }
                 if (autoRebindAttempts.incrementAndGet() <= 2) {
                     Log.w("KubeP0Scan", "No analysis frame for >=3.5s, triggering soft camera rebind")
                     lastFrameArrivalMs.set(SystemClock.elapsedRealtime())
@@ -536,6 +563,7 @@ fun CameraScanPane(
 
                         val detEngine = detectorRef.get() ?: return@CameraXCompatPreview
                         val plane = imageProxy.planes[0]
+                        val tInfer0 = if (telemetryEnabled) SystemClock.elapsedRealtime() else 0L
                         val (spec, rawDet) = detEngine.detectFromRgbaBuffer(
                             rgbaBuffer = plane.buffer,
                             imageWidth = imageProxy.width,
@@ -544,6 +572,7 @@ fun CameraScanPane(
                             pixelStride = plane.pixelStride,
                             rotationDegrees = imageProxy.imageInfo.rotationDegrees
                         )
+                        val inferMs = if (telemetryEnabled) (SystemClock.elapsedRealtime() - tInfer0).toInt().coerceAtLeast(0) else 0
 
                         val viewBox = rawDet?.let { spec.uprightPxRectToView(it.uprightBox, vw, vh) }
                         val pid = latestPuzzleId
@@ -673,6 +702,31 @@ fun CameraScanPane(
                             }
                         }
 
+                        if (telemetryEnabled) {
+                            val prevBox = prevRawBoxRef.getAndSet(rawDet?.uprightBox)
+                            val iouPrev = if (prevBox != null && rawDet != null) prevBox.iouWith(rawDet.uprightBox) else 0f
+                            telemetryRing.record(
+                                ScanFrameMetric(
+                                    elapsedMs = now,
+                                    frameSeq = telemetrySeq.incrementAndGet(),
+                                    rawConf = rawDet?.confidence ?: 0f,
+                                    iouToPrev = iouPrev,
+                                    lockState = snap.state,
+                                    boxFresh = snap.boxFresh,
+                                    coasting = snap.coasting,
+                                    continueAllowed = snap.continueAllowed,
+                                    inferMs = inferMs,
+                                    rotDeg = imageProxy.imageInfo.rotationDegrees,
+                                    rawW = imageProxy.width,
+                                    rawH = imageProxy.height,
+                                    viewW = vw.roundToInt(),
+                                    viewH = vh.roundToInt(),
+                                    evIdx = currentEvIndexRef.get(),
+                                    wbLocked = draftNow.wbLocked
+                                )
+                            )
+                        }
+
                         consecutiveAnalyzeErrors.set(0)
 
                         ContextCompat.getMainExecutor(context).execute {
@@ -696,8 +750,34 @@ fun CameraScanPane(
                         }
                     } catch (t: Throwable) {
                         Log.w("KubeP0Scan", "Analyze frame failed", t)
+                        if (telemetryEnabled) {
+                            telemetryRing.record(
+                                ScanFrameMetric(
+                                    elapsedMs = now,
+                                    frameSeq = telemetrySeq.incrementAndGet(),
+                                    rawConf = 0f,
+                                    iouToPrev = 0f,
+                                    lockState = stateMachine.currentState,
+                                    boxFresh = false,
+                                    coasting = false,
+                                    continueAllowed = false,
+                                    inferMs = -1,
+                                    rotDeg = imageProxy.imageInfo.rotationDegrees,
+                                    rawW = imageProxy.width,
+                                    rawH = imageProxy.height,
+                                    viewW = latestPreviewSize.width,
+                                    viewH = latestPreviewSize.height,
+                                    evIdx = currentEvIndexRef.get(),
+                                    wbLocked = latestDraft.wbLocked,
+                                    note = "err:${t.javaClass.simpleName}"
+                                )
+                            )
+                        }
                         if (consecutiveAnalyzeErrors.incrementAndGet() >= 5) {
                             consecutiveAnalyzeErrors.set(0)
+                            if (telemetryEnabled) {
+                                Log.i("KubeP0Diag", telemetryRing.exportCompactJson(30, "analyze_error_recovery"))
+                            }
                             ContextCompat.getMainExecutor(context).execute {
                                 if (autoRecoveryAttempts.incrementAndGet() <= 2) {
                                     detectorReloadNonce++
@@ -742,6 +822,24 @@ fun CameraScanPane(
                                 else -> IdleCyanColor
                             }
                         )
+                        .let { baseMod ->
+                            if (telemetryEnabled) {
+                                baseMod.combinedClickable(
+                                    onClick = {},
+                                    onLongClick = {
+                                        val json = telemetryRing.exportCompactJson(60, "long_press")
+                                        Log.i("KubeP0Diag", json)
+                                        try {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("KubeP0Diag", json))
+                                            diagToastText = "已复制 P0 诊断日志（${telemetryRing.size()} 帧）"
+                                        } catch (_: Throwable) {
+                                            diagToastText = "已输出 P0 诊断日志至 Logcat (KubeP0Diag)"
+                                        }
+                                    }
+                                )
+                            } else baseMod
+                        }
                         .padding(horizontal = 9.dp, vertical = 4.dp)
                 ) {
                     Text(
@@ -821,6 +919,7 @@ fun CameraScanPane(
 
             // 取景区下方状态提示
             val hintText = when {
+                diagToastText != null -> diagToastText!!
                 detectorError != null -> "${detectorError!!} · 点击重试"
                 isLocked && isCoasting -> "目标短暂丢失，请稳住魔方"
                 isLocked && !isContinueAllowed -> "正在稳帧对准，请稍稳住魔方"
@@ -1291,39 +1390,52 @@ fun CameraXCompatPreview(
         var boundProvider: ProcessCameraProvider? = null
         var disposed = false
         val listener = Runnable {
-            try {
-                val provider = providerFuture.get()
-                if (disposed) {
-                    provider.unbindAll()
-                    return@Runnable
-                }
-                boundProvider = provider
-                val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-                val analysis = ImageAnalysis.Builder()
-                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-                    .also { ia ->
-                        ia.setAnalyzer(executor) { proxy ->
-                            if (disposed) {
-                                proxy.close()
-                            } else {
-                                latestAnalyze(proxy)
+            previewView.post {
+                try {
+                    val provider = providerFuture.get()
+                    if (disposed) {
+                        provider.unbindAll()
+                        return@post
+                    }
+                    boundProvider = provider
+                    val sharedResolutionSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .build()
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(sharedResolutionSelector)
+                        .build()
+                        .also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
+                    val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(sharedResolutionSelector)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                        .also { ia ->
+                            ia.setAnalyzer(executor) { proxy ->
+                                if (disposed) {
+                                    proxy.close()
+                                } else {
+                                    latestAnalyze(proxy)
+                                }
                             }
                         }
-                    }
 
-                provider.unbindAll()
-                val cam = provider.bindToLifecycle(
-                    lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview,
-                    analysis
-                )
-                latestOnBound(cam)
-            } catch (_: Throwable) {
+                    provider.unbindAll()
+                    val groupBuilder = UseCaseGroup.Builder()
+                        .addUseCase(preview)
+                        .addUseCase(analysis)
+                    previewView.viewPort?.let { groupBuilder.setViewPort(it) }
+                    val cam = provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        groupBuilder.build()
+                    )
+                    latestOnBound(cam)
+                } catch (t: Throwable) {
+                    Log.w("KubeP0Scan", "CameraX bind failed", t)
+                }
             }
         }
         providerFuture.addListener(listener, ContextCompat.getMainExecutor(context))

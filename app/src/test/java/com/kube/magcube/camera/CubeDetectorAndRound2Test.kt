@@ -510,6 +510,41 @@ class CubeDetectorAndRound2Test {
     }
 
     @Test
+    fun testScanTelemetryRingBufferCapacityAndJsonExport() {
+        val ring = ScanTelemetryRingBuffer(capacity = 120)
+        for (i in 1..150) {
+            ring.record(
+                ScanFrameMetric(
+                    elapsedMs = i * 50L,
+                    frameSeq = i.toLong(),
+                    rawConf = 0.85f,
+                    iouToPrev = 0.92f,
+                    lockState = DetectionLockState.LOCKED,
+                    boxFresh = true,
+                    coasting = false,
+                    continueAllowed = i >= 5,
+                    inferMs = 18,
+                    rotDeg = 90,
+                    rawW = 640,
+                    rawH = 480,
+                    viewW = 720,
+                    viewH = 640,
+                    evIdx = 0,
+                    wbLocked = false
+                )
+            )
+        }
+        assertEquals(120, ring.size())
+        val last5 = ring.snapshotLast(5)
+        assertEquals(listOf(146L, 147L, 148L, 149L, 150L), last5.map { it.frameSeq })
+        val json = ring.exportCompactJson(maxCount = 3, reason = "test")
+        assertTrue(json.contains("\"reason\":\"test\""))
+        assertTrue(json.contains("\"count\":3"))
+        assertTrue(json.contains("\"seq\":150"))
+        assertFalse(json.contains("\"seq\":147"))
+    }
+
+    @Test
     fun testCenterRing55To82PercentAndAllSixPuzzlesGLMapping() {
         assertTrue(CellPixelSampler.centerRingOffsets.size >= 40)
         for ((u, v) in CellPixelSampler.centerRingOffsets) {

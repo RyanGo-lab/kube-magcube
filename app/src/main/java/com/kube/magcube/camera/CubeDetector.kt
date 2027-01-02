@@ -691,3 +691,94 @@ class CubeDetector(context: Context) : AutoCloseable {
         }
     }
 }
+
+/**
+ * Step 1.5 轻量现场诊断指标（纯数值，零图像/隐私，仅用于内测/Debug 取证）。
+ */
+data class ScanFrameMetric(
+    val elapsedMs: Long,
+    val frameSeq: Long,
+    val rawConf: Float,
+    val iouToPrev: Float,
+    val lockState: DetectionLockState,
+    val boxFresh: Boolean,
+    val coasting: Boolean,
+    val continueAllowed: Boolean,
+    val inferMs: Int,
+    val rotDeg: Int,
+    val rawW: Int,
+    val rawH: Int,
+    val viewW: Int,
+    val viewH: Int,
+    val evIdx: Int,
+    val wbLocked: Boolean,
+    val note: String = ""
+)
+
+/**
+ * 固定容量环形日志缓冲区（默认 120 帧，内存 < 24 KB），用于捕获异常/卡死前轨迹。
+ */
+class ScanTelemetryRingBuffer(private val capacity: Int = 120) {
+    private val buf = arrayOfNulls<ScanFrameMetric>(capacity.coerceAtLeast(1))
+    private var head = 0
+    private var count = 0
+
+    @Synchronized
+    fun record(metric: ScanFrameMetric) {
+        buf[head] = metric
+        head = (head + 1) % buf.size
+        if (count < buf.size) count++
+    }
+
+    @Synchronized
+    fun size(): Int = count
+
+    @Synchronized
+    fun clear() {
+        buf.fill(null)
+        head = 0
+        count = 0
+    }
+
+    @Synchronized
+    fun snapshotLast(maxCount: Int = capacity): List<ScanFrameMetric> {
+        val n = min(count, maxCount.coerceAtLeast(0))
+        if (n == 0) return emptyList()
+        val out = ArrayList<ScanFrameMetric>(n)
+        val start = (head - n + buf.size * 2) % buf.size
+        for (i in 0 until n) {
+            buf[(start + i) % buf.size]?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun exportCompactJson(maxCount: Int = 60, reason: String = "manual"): String {
+        val items = snapshotLast(maxCount)
+        val sb = StringBuilder(items.size * 120 + 64)
+        sb.append("{\"reason\":\"").append(reason.replace("\"", "'"))
+        sb.append("\",\"count\":").append(items.size).append(",\"frames\":[")
+        items.forEachIndexed { idx, m ->
+            if (idx > 0) sb.append(',')
+            sb.append("{\"t\":").append(m.elapsedMs)
+                .append(",\"seq\":").append(m.frameSeq)
+                .append(",\"conf\":").append("%.2f".format(m.rawConf))
+                .append(",\"iou\":").append("%.2f".format(m.iouToPrev))
+                .append(",\"st\":\"").append(if (m.lockState == DetectionLockState.LOCKED) "L" else "S").append('"')
+                .append(",\"fresh\":").append(if (m.boxFresh) 1 else 0)
+                .append(",\"coast\":").append(if (m.coasting) 1 else 0)
+                .append(",\"cont\":").append(if (m.continueAllowed) 1 else 0)
+                .append(",\"ms\":").append(m.inferMs)
+                .append(",\"rot\":").append(m.rotDeg)
+                .append(",\"raw\":\"").append(m.rawW).append('x').append(m.rawH).append('"')
+                .append(",\"view\":\"").append(m.viewW).append('x').append(m.viewH).append('"')
+                .append(",\"ev\":").append(m.evIdx)
+                .append(",\"wb\":").append(if (m.wbLocked) 1 else 0)
+            if (m.note.isNotEmpty()) {
+                sb.append(",\"note\":\"").append(m.note.replace("\"", "'")).append('"')
+            }
+            sb.append('}')
+        }
+        sb.append("]}")
+        return sb.toString()
+    }
+}
